@@ -231,9 +231,17 @@ class ChartWizardWidget(QtWidgets.QWidget):
             "この棒より伸びていれば、滑りでは説明できない買いが入っています。"
         )
 
+        # 日経VIの前日比（VIポイント）。エントリー判定と同じ。
+        self.iv_vi_check: QtWidgets.QCheckBox = QtWidgets.QCheckBox("日経VI")
+        self.iv_vi_check.setToolTip(
+            "日経VIの前日比（VIポイント）。基準はIVと同じ前日の引け\n"
+            "（基準固定なら直近の引け）の時点の日経VI。"
+        )
+
         for box in (
             self.iv_atm_check, self.iv_put_check,
             self.iv_call_check, self.iv_level_check, self.iv_sigma_check,
+            self.iv_vi_check,
         ):
             # ATM と 面の上下 は互いにほぼ重なるので、既定では両方とも
             # 出さず、ウィング（Put / Call）だけを出す。
@@ -241,9 +249,19 @@ class ChartWizardWidget(QtWidgets.QWidget):
             box.setChecked(box not in (
                 self.iv_atm_check, self.iv_level_check,
             ))
-            if box is not self.iv_sigma_check:
+            if box not in (self.iv_sigma_check, self.iv_vi_check):
                 box.setToolTip("IVパネルのこの系列の表示/非表示")
             box.toggled.connect(self._on_iv_series_toggled)
+
+        # 前日比IVを棒ではなく線で描く（エントリー判定の「線」と同じ）
+        self.iv_line_check: QtWidgets.QCheckBox = QtWidgets.QCheckBox("線")
+        self.iv_line_check.setChecked(True)
+        self.iv_line_check.setToolTip(
+            "IVパネルを線で描きます（OFFで棒）。\n"
+            "基準固定がOFFのときは、基準が入れ替わる17:00で線を切ります。\n"
+            "行使価格が入れ替わった足へつなぐ線は破線です。"
+        )
+        self.iv_line_check.toggled.connect(self._on_iv_line_toggled)
 
         self.iv_alpha_spin: QtWidgets.QDoubleSpinBox = QtWidgets.QDoubleSpinBox()
         self.iv_alpha_spin.setRange(0.05, 1.00)
@@ -354,10 +372,12 @@ class ChartWizardWidget(QtWidgets.QWidget):
         hbox.addWidget(self.iv_call_check)
         hbox.addWidget(self.iv_level_check)
         hbox.addWidget(self.iv_sigma_check)
+        hbox.addWidget(self.iv_vi_check)
         # Δ0.02 は Δ0.1 の外側のウィングなので、IV系列の並びの最後へ
         # （エントリー判定と同じ順番: ATM / Δ0.1 / 面 / σ / Δ0.02）
         hbox.addWidget(self.d002_put_check)
         hbox.addWidget(self.d002_call_check)
+        hbox.addWidget(self.iv_line_check)
         hbox.addWidget(QtWidgets.QLabel("透明度"))
         hbox.addWidget(self.iv_alpha_spin)
         hbox.addWidget(self.trend_check)
@@ -419,6 +439,8 @@ class ChartWizardWidget(QtWidgets.QWidget):
         chart._items["otm_strike_iv"].show_call = self.iv_call_check.isChecked()
         chart._items["otm_strike_iv"].show_atm_level = self.iv_level_check.isChecked()
         chart._items["otm_strike_iv"].show_sigma = self.iv_sigma_check.isChecked()
+        chart._items["otm_strike_iv"].show_vi = self.iv_vi_check.isChecked()
+        chart._items["otm_strike_iv"].line_mode = self.iv_line_check.isChecked()
         chart._items["otm_strike_iv"].fixed_reference = self.fixed_ref_check.isChecked()
         # wire the trend overlay: y-range delegation + current toggle states
         trend_item = chart._items["trend"]
@@ -481,8 +503,16 @@ class ChartWizardWidget(QtWidgets.QWidget):
                     self.iv_call_check.isChecked(),
                     self.iv_level_check.isChecked(),
                     self.iv_sigma_check.isChecked(),
+                    self.iv_vi_check.isChecked(),
                 )
             chart._update_y_range()
+
+    def _on_iv_line_toggled(self, checked: bool) -> None:
+        """IVパネルを線で描くか棒で描くか（開いている全チャート）。"""
+        for chart in self.charts.values():
+            item = chart._items.get("otm_strike_iv")
+            if isinstance(item, IvItem):
+                item.set_line_mode(checked)
 
     def _on_iv_alpha_changed(self, value: float) -> None:
         """Fill opacity of the IV bars on every open chart."""

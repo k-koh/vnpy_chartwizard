@@ -1,3 +1,4 @@
+import bisect
 from datetime import datetime, time, timedelta
 from typing import Dict, Tuple
 from dataclasses import dataclass
@@ -11,7 +12,8 @@ from vnpy.chart.item import (
     ChartItem, make_axis_tag, place_axis_tag, SIGMA_STEPS, make_sigma_pen,
     draw_step_level,
 )
-from vnpy.trader.constant import OptionPrevIvType
+from vnpy.trader.constant import OptionPrevIvType, Interval
+from vnpy.trader.database import get_database
 from vnpy.trader.database import DB_TZ
 from vnpy.trader.ui import QtCore, QtGui
 from vnpy.trader.object import BarData
@@ -103,6 +105,9 @@ class IvItem(ChartItem):
         # 先物σ。0σ の線と同じ黄色（エントリー判定のσの棒とも同じ色）。
         self.sigma_pen: QtGui.QPen = pg.mkPen(color=YELLOW_COLOR, width=PEN_WIDTH)
         self.sigma_brush: QtGui.QBrush = pg.mkBrush(color=YELLOW_COLOR)
+        # 日経VIの前日比（VIポイント）。エントリー判定と同じマゼンタ。
+        self.vi_pen: QtGui.QPen = pg.mkPen(color=MAGENTA_COLOR, width=PEN_WIDTH)
+        self.vi_brush: QtGui.QBrush = pg.mkBrush(color=MAGENTA_COLOR)
 
         self.iv_ranges: dict[tuple[int, int], tuple[float, float]] = {}
 
@@ -140,6 +145,11 @@ class IvItem(ChartItem):
         self.show_call: bool = True
         self.show_atm_level: bool = True
         self.show_sigma: bool = False
+        self.show_vi: bool = True
+        # True: 棒ではなく線で描く（エントリー判定の「線」と同じ）。
+        self.line_mode: bool = True
+        # 基準時刻 → その時点の日経VI（前日比の引く相手）
+        self._prev_vi_cache: Dict[datetime, "float | None"] = {}
 
         # Value labels drawn beside each series' latest point (pg.TextItem,
         # created lazily once the item has a ViewBox).
@@ -249,6 +259,53 @@ class IvItem(ChartItem):
             return 0.0
 
 
+    def _prev_vi(self, ref: "datetime | None", now: datetime) -> "float | None":
+        """その足の基準（前日の引けの日足スナップショット）時点の日経VI。
+
+        オプションIVと同じ基準で引くので、基準固定 OFF なら各足の前日、
+        ON なら直近の引けの VI になる。値は先物の足に記録されている
+        n225_vi から、基準時刻より前の最後の値を使う（OptionMaster の
+        前日VI（nk-vin1）は DB に無いことがあり、当てにできない）。
+        チャートの足が基準より新しいときだけ DB の分足を読む。
+        """
+        if ref is None:
+            ref = self.reference_datetime(now)
+            if ref is None:
+                return None
+        if ref in self._prev_vi_cache:
+            return self._prev_vi_cache[ref]
+
+        value: "float | None" = None
+        bars = self._manager.get_all_bars()
+        first_dt = bars[0].datetime if bars else None
+        if bars and first_dt < ref:
+            # 足は時刻順。基準より前の最後の足から、VI のある足をさかのぼる
+            times = [bar.datetime for bar in bars]
+            i: int = bisect.bisect_left(times, ref) - 1
+            while i >= 0:
+                vi = getattr(bars[i], "n225_vi", 0)
+                if vi:
+                    value = vi
+                    break
+                i -= 1
+        if value is None and bars:
+            # チャートの足より前の基準: 先物の分足を DB から読む
+            try:
+                minute_bars = get_database().load_bar_data(
+                    symbol=bars[0].symbol, exchange=bars[0].exchange,
+                    interval=Interval.MINUTE,
+                    start=ref - timedelta(days=4), end=ref,
+                )
+            except Exception:
+                minute_bars = []
+            for bar in reversed(minute_bars):
+                if bar.datetime < ref and getattr(bar, "n225_vi", 0):
+                    value = bar.n225_vi
+                    break
+
+        self._prev_vi_cache[ref] = value
+        return value
+
     def _should_reinit(self) -> bool:
         """Check if cache should be cleared and re-initialized."""
         if not self.eris_p_iv:
@@ -289,6 +346,7 @@ class IvItem(ChartItem):
         self.own_ref_dates.clear()
         self.atm_iv_daily.clear()
         self.n225_vi.clear()
+        self._prev_vi_cache.clear()
         self.iv_ranges.clear()
 
     def reload_prev_day_data(self) -> None:
@@ -356,7 +414,7 @@ class IvItem(ChartItem):
                     atm_price,
                     ref_dt
                 )
-                prev_n225_vi = self.get_prev_day_n225_vi(dt)
+                prev_n225_vi = self._prev_vi(self.prev_ref_dates[n], dt)
 
                 iv = bar.eris_p_iv
                 self.eris_p_iv[n] = (iv - prev_p_iv) * 100.0 if iv is not None and iv != 0 and prev_p_iv else 0
@@ -426,7 +484,7 @@ class IvItem(ChartItem):
                 atm_price,
                 ref_dt
             )
-            prev_n225_vi = self.get_prev_day_n225_vi(dt)
+            prev_n225_vi = self._prev_vi(self.prev_ref_dates[ix], dt)
 
             iv = bar.eris_p_iv
             self.eris_p_iv[ix] = (iv - prev_p_iv) * 100.0 if iv is not None and iv != 0 and prev_p_iv else 0
@@ -514,6 +572,11 @@ class IvItem(ChartItem):
                 (self.sigma_values.get(ix, 0.0), self.sigma_values.get(ix - 1),
                  self.sigma_pen, self.sigma_brush, {})
             )
+        if self.show_vi:
+            series_points.append(
+                (self.n225_vi.get(ix, 0.0), self.n225_vi.get(ix - 1),
+                 self.vi_pen, self.vi_brush, {})
+            )
 
         picture = QtGui.QPicture()
         painter = QtGui.QPainter(picture)
@@ -552,6 +615,43 @@ class IvItem(ChartItem):
             )
             bars.append((value, pen, rolled))
         bars.sort(key=lambda t: abs(t[0]), reverse=True)
+
+        if self.line_mode:
+            # 線: 1本前の点からこの点へ（エントリー判定の「線」と同じ）。
+            # 基準固定 OFF で基準が入れ替わった足（毎日17:00）は、前の基準の
+            # 最後の点とつながない。行使価格が入れ替わった足の線は破線。
+            ref_break: bool = bool(
+                not self.fixed_reference and own_reference and previous_own
+                and own_reference != previous_own
+            )
+            for value, prev_value, pen, _brush, strike_map in series_points:
+                if not value:
+                    continue
+                if prev_value and not ref_break:
+                    s_now = strike_map.get(ix)
+                    s_prev = strike_map.get(ix - 1)
+                    seg_pen: QtGui.QPen = QtGui.QPen(pen)
+                    seg_pen.setWidthF(1.5)
+                    seg_pen.setCosmetic(True)       # 太さは画面の px
+                    if s_now is not None and s_prev is not None and s_now != s_prev:
+                        seg_pen.setStyle(QtCore.Qt.PenStyle.DashLine)
+                    painter.setPen(seg_pen)
+                    painter.drawLine(
+                        QtCore.QPointF(ix - 1, prev_value),
+                        QtCore.QPointF(ix, value),
+                    )
+                # 点の印は短い太い横棒（drawPoint は QPicture の再生時に
+                # データ座標で太さが拡大されてしまうため）
+                dot_pen: QtGui.QPen = QtGui.QPen(pen)
+                dot_pen.setWidthF(3.0)
+                dot_pen.setCosmetic(True)
+                dot_pen.setStyle(QtCore.Qt.PenStyle.SolidLine)
+                painter.setPen(dot_pen)
+                painter.drawLine(
+                    QtCore.QPointF(ix - 0.12, value),
+                    QtCore.QPointF(ix + 0.12, value),
+                )
+            bars = []                   # 棒は描かない
 
         painter.setPen(QtCore.Qt.PenStyle.NoPen)
         for value, pen, _rolled in bars:
@@ -662,6 +762,7 @@ class IvItem(ChartItem):
             (self.atm_iv, self.show_atm),
             (self.atm_level_iv, self.show_atm_level),
             (self.sigma_values, self.show_sigma),
+            (self.n225_vi, self.show_vi),
             (self.delta002_p_iv, self.show_delta002_put),
             (self.delta002_c_iv, self.show_delta002_call),
         ]
@@ -752,6 +853,10 @@ class IvItem(ChartItem):
         if self.show_sigma:
             min_candidates.append(min(sigma_vals))
             max_candidates.append(max(sigma_vals))
+        if self.show_vi:
+            vi_vals = self._values_in(self.n225_vi, min_ix, max_ix) or [0.0]
+            min_candidates.append(min(vi_vals))
+            max_candidates.append(max(vi_vals))
         if self.show_delta002_put:
             min_candidates.append(d002_p_min)
             max_candidates.append(d002_p_max)
@@ -820,20 +925,27 @@ class IvItem(ChartItem):
 
     def set_series_visible(
         self, atm: bool, put: bool, call: bool, level: bool = True,
-        sigma: bool = False
+        sigma: bool = False, vi: bool = True
     ) -> None:
-        """Show/hide the ATM, Δ0.1 Put, Δ0.1 Call, ATM面の上下 and 先物σ bars."""
-        state = (atm, put, call, level, sigma)
+        """Show/hide the ATM, Δ0.1 Put, Δ0.1 Call, ATM面の上下, 先物σ and 日経VI."""
+        state = (atm, put, call, level, sigma, vi)
         if state == (self.show_atm, self.show_put, self.show_call,
-                     self.show_atm_level, self.show_sigma):
+                     self.show_atm_level, self.show_sigma, self.show_vi):
             return
         (
             self.show_atm, self.show_put, self.show_call,
-            self.show_atm_level, self.show_sigma
+            self.show_atm_level, self.show_sigma, self.show_vi
         ) = state
         self.iv_ranges.clear()      # 面の上下 takes part in the y-range
         self._invalidate()
         self.refresh_y_range()
+
+    def set_line_mode(self, line: bool) -> None:
+        """前日比IVを線で描くか（True）、棒で描くか（False）。"""
+        if self.line_mode == line:
+            return
+        self.line_mode = line
+        self._invalidate()
 
     def set_fixed_reference(self, fixed: bool) -> None:
         """基準日を全バー共通の1本にするか、各足の前日にするか。"""
@@ -1027,6 +1139,7 @@ class IvItem(ChartItem):
             (self.atm_iv, WHITE_COLOR, self.show_atm),
             (self.atm_level_iv, SPRING_GREEN_COLOR, self.show_atm_level),
             (self.sigma_values, YELLOW_COLOR, self.show_sigma),
+            (self.n225_vi, MAGENTA_COLOR, self.show_vi),
             (self.eris_p_iv, DOWN_COLOR, self.show_put),
             (self.eris_c_iv, RED_COLOR, self.show_call),
         ]
@@ -1355,6 +1468,7 @@ class IvItem(ChartItem):
             ("atm_level", self.atm_level_iv, SPRING_GREEN_COLOR, "面", self.show_atm_level),
             ("d002_p", self.delta002_p_iv, BLUE_COLOR, "P2", self.show_delta002_put),
             ("d002_c", self.delta002_c_iv, YELLOW_COLOR, "C2", self.show_delta002_call),
+            ("vi", self.n225_vi, MAGENTA_COLOR, "VI", self.show_vi),
         ]
 
         for key, data, color, tag, visible in specs:
@@ -1474,6 +1588,8 @@ class IvItem(ChartItem):
                 words.append(level)
             if self.show_sigma:
                 words.append(f"先物σ黄 {self.sigma_values.get(ix, 0.0):+.2f}")
+            if self.show_vi:
+                words.append(f"日経VI紫 {self.n225_vi.get(ix, 0.0):+.2f}")
             if self.show_delta002_call:
                 words.append(call002)
 
@@ -1504,6 +1620,8 @@ class IvItem(ChartItem):
         self.atm_iv.clear()
         self.atm_level_iv.clear()
         self.sigma_values.clear()
+        self.n225_vi.clear()
+        self._prev_vi_cache.clear()
         self.prev_ref_dates.clear()
         self.own_ref_dates.clear()
         self.iv_ranges.clear()
