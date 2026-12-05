@@ -263,6 +263,26 @@ class ChartWizardWidget(QtWidgets.QWidget):
         )
         self.iv_line_check.toggled.connect(self._on_iv_line_toggled)
 
+        # デルタ線 / ピン留め線（エントリー判定と同じ切替）。どの系列を出すかは
+        # ATM / Δ0.1 / Δ0.02 のチェックに従い、こちらは線の種類を選ぶ。
+        self.iv_delta_lines_check: QtWidgets.QCheckBox = QtWidgets.QCheckBox("デルタ線")
+        self.iv_delta_lines_check.setChecked(True)
+        self.iv_delta_lines_check.setToolTip(
+            "ATM / Δ0.1 / Δ0.02 のデルタ線（足ごとにその時のΔで行使価格を\n"
+            "選び直す線）の表示/非表示。ピン留め線だけ見たいときにOFF。"
+        )
+        self.iv_pinned_check: QtWidgets.QCheckBox = QtWidgets.QCheckBox("ピン留め")
+        self.iv_pinned_check.setChecked(False)
+        self.iv_pinned_check.setToolTip(
+            "ピン留め線（固定行使価格）。最新の足の ATM / Δ0.1 / Δ0.02 の行使価格に\n"
+            "固定し、その銘柄の前日比IVを追います（破線）。過去の値はDBの15分足\n"
+            f"（直近{IvItem.PIN_HISTORY_DAYS}日）、形成中の足はティックでOptionMasterの\n"
+            "チェーンから更新します。行使価格は「新規チャート」や基準固定の切替で\n"
+            "付け直します。※15分足より細かい足では、その足を含む15分足の値です。"
+        )
+        for box in (self.iv_delta_lines_check, self.iv_pinned_check):
+            box.toggled.connect(self._on_iv_line_kinds_toggled)
+
         self.iv_alpha_spin: QtWidgets.QDoubleSpinBox = QtWidgets.QDoubleSpinBox()
         self.iv_alpha_spin.setRange(0.05, 1.00)
         self.iv_alpha_spin.setSingleStep(0.05)
@@ -276,9 +296,9 @@ class ChartWizardWidget(QtWidgets.QWidget):
 
         # 比較先の営業日数。1 = 前日比（毎日0から描き直される）。数日単位で
         # IV水準がどちらに動いたかを見たいときに増やす。
-        # 基準日を全バー共通に固定するか（既定）、各足の前日にするか。
+        # 基準日を全バー共通に固定するか、各足の前日にするか（既定）。
         self.fixed_ref_check: QtWidgets.QCheckBox = QtWidgets.QCheckBox("基準固定")
-        self.fixed_ref_check.setChecked(True)
+        self.fixed_ref_check.setChecked(False)
         self.fixed_ref_check.setToolTip(
             "ON : 全バーを同じ1本の引け（上の基準日）を0として描く。\n"
             "     履歴も今日も同じ0基準なので、数日〜数週間のIV水準の\n"
@@ -377,6 +397,8 @@ class ChartWizardWidget(QtWidgets.QWidget):
         # （エントリー判定と同じ順番: ATM / Δ0.1 / 面 / σ / Δ0.02）
         hbox.addWidget(self.d002_put_check)
         hbox.addWidget(self.d002_call_check)
+        hbox.addWidget(self.iv_delta_lines_check)
+        hbox.addWidget(self.iv_pinned_check)
         hbox.addWidget(self.iv_line_check)
         hbox.addWidget(QtWidgets.QLabel("透明度"))
         hbox.addWidget(self.iv_alpha_spin)
@@ -442,6 +464,8 @@ class ChartWizardWidget(QtWidgets.QWidget):
         chart._items["otm_strike_iv"].show_vi = self.iv_vi_check.isChecked()
         chart._items["otm_strike_iv"].line_mode = self.iv_line_check.isChecked()
         chart._items["otm_strike_iv"].fixed_reference = self.fixed_ref_check.isChecked()
+        chart._items["otm_strike_iv"].show_delta_lines = self.iv_delta_lines_check.isChecked()
+        chart._items["otm_strike_iv"].show_pinned = self.iv_pinned_check.isChecked()
         # wire the trend overlay: y-range delegation + current toggle states
         trend_item = chart._items["trend"]
         trend_item.candle_item = chart._items["candle"]
@@ -513,6 +537,17 @@ class ChartWizardWidget(QtWidgets.QWidget):
             item = chart._items.get("otm_strike_iv")
             if isinstance(item, IvItem):
                 item.set_line_mode(checked)
+
+    def _on_iv_line_kinds_toggled(self, _checked: bool) -> None:
+        """デルタ線 / ピン留め線の表示を、開いている全チャートに反映する。"""
+        for chart in self.charts.values():
+            item = chart._items.get("otm_strike_iv")
+            if isinstance(item, IvItem):
+                item.set_line_kinds(
+                    self.iv_delta_lines_check.isChecked(),
+                    self.iv_pinned_check.isChecked(),
+                )
+            chart._update_y_range()
 
     def _on_iv_alpha_changed(self, value: float) -> None:
         """Fill opacity of the IV bars on every open chart."""

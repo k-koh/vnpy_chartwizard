@@ -12,8 +12,9 @@ from vnpy.chart.item import (
     ChartItem, make_axis_tag, place_axis_tag, SIGMA_STEPS, make_sigma_pen,
     draw_step_level,
 )
-from vnpy.trader.constant import OptionPrevIvType, Interval
+from vnpy.trader.constant import OptionPrevIvType, Interval, Exchange
 from vnpy.trader.database import get_database
+from vnpy.trader.utility import jpx_market_open
 from vnpy.trader.database import DB_TZ
 from vnpy.trader.ui import QtCore, QtGui
 from vnpy.trader.object import BarData
@@ -62,6 +63,17 @@ class IvItem(ChartItem):
     SIGNAL_VOLUME_PER_10MIN: float = 20.0
     SIGNAL_OPEN_SKIP_MINUTES: int = 30  # ignore the reopen repricing
     SIGNAL_DAY_SESSION_ONLY: bool = True    # night signals lost 4 of 5
+
+    # --- ピン留め線（固定行使価格） --------------------------------------------
+    # 系列 → 使う銘柄の種別。ATM は同じ行使価格の C と P の平均（前日側の
+    # ATM IV と同じ作り方）。
+    PIN_SERIES: Dict[str, tuple[str, ...]] = {
+        "atm": ("C", "P"), "put": ("P",), "call": ("C",),
+        "p2": ("P",), "c2": ("C",),
+    }
+    # 15分足（全銘柄）を読むのは重いので、ピン留め線は直近この日数だけ描く。
+    # 行使価格を固定した線を何週間も遡っても、別の銘柄の話になるので十分。
+    PIN_HISTORY_DAYS: int = 7
 
     def __init__(self, manager: BarManager):
         """"""
@@ -209,6 +221,10 @@ class IvItem(ChartItem):
         # これにほぼ比例するので、同じ物差しに並べて見比べられるようにする。
         # 足の中の値だけで出せるので、DBの列は要らない。
         self.sigma_values: Dict[int, float] = {}
+        # 先物σを描く高さ。σ × IVの1σ（ATM IV / √252、σ帯と同じ物差し）。
+        # 先物 −1.0σ が IV の −1.0σ帯に乗る。約分すると先物の前日比(%)。
+        # 数字（札・情報）は sigma_values（σ）のまま出す。
+        self.sigma_plot: Dict[int, float] = {}
         self.n225_vi: Dict[int, float] = {}
 
         # 各足が 0 の基準にしている日足スナップショットの時刻。ここが1本前と
@@ -226,6 +242,23 @@ class IvItem(ChartItem):
 
         # Y範囲の直しを1回だけ予約するための印（_ensure_y_range 参照）
         self._pending_y_range: bool = False
+
+        # --- デルタ線 / ピン留め線（エントリー判定と同じ切替） -------------
+        # デルタ線: 足ごとにその時のΔで選び直した行使価格の前日比（従来の線）。
+        # ピン留め線: 最新の足の行使価格に固定し、その銘柄の前日比を追う
+        # （IV時系列チャートのピン留めと同じ考え方）。どの系列を出すかは
+        # show_atm / show_put / … に従い、こちらは線の種類を選ぶ。
+        self.show_delta_lines: bool = True
+        self.show_pinned: bool = False
+        # 系列 → 固定した行使価格（キャッシュを作り直すときに付け直す）
+        self._pin_strikes: Dict[str, int] = {}
+        # 銘柄(vt_symbol) → {15分足の開始時刻: IV(%)}（DBの15m足）と並べた時刻
+        self._pin_iv: Dict[str, Dict[datetime, float]] = {}
+        self._pin_times: Dict[str, list[datetime]] = {}
+        self._pin_key: tuple | None = None
+        # 系列 → {足の番号: 前日比}、{足の番号: IV(%)}
+        self.pin_diff: Dict[str, Dict[int, float]] = {s: {} for s in self.PIN_SERIES}
+        self.pin_raw: Dict[str, Dict[int, float]] = {s: {} for s in self.PIN_SERIES}
 
 
     def get_prev_day_option_iv(self, vt_symbol: str, prev_iv_type: OptionPrevIvType, put_strike: int, call_strike: int,
@@ -342,12 +375,247 @@ class IvItem(ChartItem):
         self.atm_iv.clear()
         self.atm_level_iv.clear()
         self.sigma_values.clear()
+        self.sigma_plot.clear()
         self.prev_ref_dates.clear()
         self.own_ref_dates.clear()
         self.atm_iv_daily.clear()
         self.n225_vi.clear()
         self._prev_vi_cache.clear()
         self.iv_ranges.clear()
+        self._clear_pinned()
+
+    def _clear_pinned(self) -> None:
+        """ピン留め線の値を捨てる（行使価格も次の計算で付け直す）。
+        DBから読んだ15分足（_pin_iv）は、銘柄が同じなら使い回す。"""
+        self._pin_strikes = {}
+        for values in self.pin_diff.values():
+            values.clear()
+        for values in self.pin_raw.values():
+            values.clear()
+
+    # ------------------------------------------------------------ ピン留め線
+    @staticmethod
+    def _pin_vt_symbol(vt_symbol: str, cp: str, strike: int) -> str:
+        """先物 nk-2612.JPX → オプション nk-2612-P-45000.JPX"""
+        return f"{vt_symbol.split('.')[0]}-{cp}-{int(strike)}.JPX"
+
+    def _pin_symbols(self, vt_symbol: str) -> set[str]:
+        return {
+            self._pin_vt_symbol(vt_symbol, cp, strike)
+            for series, strike in self._pin_strikes.items()
+            for cp in self.PIN_SERIES[series]
+        }
+
+    def _anchor_pinned(self, bar: BarData) -> None:
+        """行使価格を最新の足に固定する。ATM はデルタ線と同じく先物を
+        1,000円に丸めた行使価格。"""
+        strikes: Dict[str, int] = {
+            "atm": round(bar.close_price / 1000) * 1000,
+            "put": bar.eris_p_strike, "call": bar.eris_c_strike,
+            "p2": bar.delta002_p_strike, "c2": bar.delta002_c_strike,
+        }
+        self._pin_strikes = {s: int(k) for s, k in strikes.items() if k}
+
+    def _load_pinned_iv(self, vt_symbol: str, first_dt: datetime) -> None:
+        """固定した銘柄の15分足IV(%)をDBから読む（直近 PIN_HISTORY_DAYS 日）。
+
+        DBの load_option_data は全銘柄を返すので、要る銘柄だけ残す。
+        同じ銘柄の組で読み直すときは、前回の最後の時刻から読むだけにする
+        （形成中の15分足は毎分上書きされているので、そこも読み直しになる）。
+        """
+        symbols: set[str] = self._pin_symbols(vt_symbol)
+        now: datetime = datetime.now(DB_TZ)
+        start: datetime = max(first_dt, now - timedelta(days=self.PIN_HISTORY_DAYS))
+        start = start - timedelta(minutes=15)
+
+        key: tuple = (frozenset(symbols), start.date())
+        if key == self._pin_key and any(self._pin_iv.values()):
+            last: datetime = max(max(v) for v in self._pin_iv.values() if v)
+            query_start: datetime = last
+        else:
+            self._pin_key = key
+            self._pin_iv = {}
+            query_start = start
+
+        try:
+            bars = get_database().load_option_data(
+                symbol="", exchange=Exchange.JPX, interval=Interval.MINUTE15,
+                start=query_start, end=now,
+            )
+        except Exception:
+            bars = []
+        for option_bar in bars:
+            if option_bar.vt_symbol not in symbols or not option_bar.iv:
+                continue
+            self._pin_iv.setdefault(option_bar.vt_symbol, {})[option_bar.datetime] = (
+                option_bar.iv * 100.0
+            )
+        self._pin_times = {s: sorted(v) for s, v in self._pin_iv.items()}
+
+    def _bar_window(self, ix: int) -> tuple[datetime, datetime] | None:
+        """ix 本目の足に入る15分足の範囲 [lo, end)。その中の最後の15分足を使う。"""
+        def aware(value: datetime) -> datetime:
+            # DBの15分足は DB_TZ 付き。足の時刻に tz が無ければ合わせる。
+            return value.replace(tzinfo=DB_TZ) if value.tzinfo is None else value
+
+        bar = self._manager.get_bar(ix)
+        if bar is None:
+            return None
+        dt: datetime = aware(bar.datetime)
+        next_bar = self._manager.get_bar(ix + 1) if ix + 1 < self._manager.get_count() else None
+        if next_bar is not None:
+            end: datetime = aware(next_bar.datetime)
+        else:
+            prev_bar = self._manager.get_bar(ix - 1) if ix > 0 else None
+            gap: timedelta = timedelta(minutes=15)
+            if prev_bar is not None:
+                step: timedelta = dt - aware(prev_bar.datetime)
+                if timedelta(0) < step <= timedelta(days=1):
+                    gap = step
+            end = dt + gap
+        lo: datetime = dt.replace(minute=dt.minute - dt.minute % 15, second=0, microsecond=0)
+        return lo, end
+
+    def _pin_db_iv(self, symbol: str, lo: datetime, end: datetime) -> float | None:
+        times = self._pin_times.get(symbol)
+        if not times:
+            return None
+        j: int = bisect.bisect_left(times, end) - 1
+        if j < 0 or times[j] < lo:
+            return None
+        return self._pin_iv[symbol][times[j]]
+
+    def _live_iv(self, symbol: str) -> float | None:
+        """OptionMaster が持っている今のIV(%)。"""
+        option_engine = self._manager.main_engine.get_engine(OPTION_APP_NAME)
+        if not option_engine:
+            return None
+        instrument = option_engine.get_instrument(symbol)
+        iv = getattr(instrument, "mid_impv", 0) if instrument is not None else 0
+        return iv * 100.0 if iv else None
+
+    def _compute_pinned(self, ix: int, ref_dt: datetime, live: bool) -> None:
+        """ix 本目のピン留め線の IV と前日比を計算する。
+
+        前日比はデルタ線と同じ: 同じ行使価格の前日の引け（基準固定なら
+        直近の引け）との差。live なら形成中の足として、チェーンの今のIVを使う。
+        """
+        for series in self.PIN_SERIES:
+            self.pin_diff[series].pop(ix, None)
+            self.pin_raw[series].pop(ix, None)
+        bar = self._manager.get_bar(ix)
+        window = self._bar_window(ix)
+        if bar is None or window is None or not self._pin_strikes:
+            return
+        lo, end = window
+
+        def iv_of(cp: str, strike: int) -> float | None:
+            symbol: str = self._pin_vt_symbol(bar.vt_symbol, cp, strike)
+            if live:
+                value = self._live_iv(symbol)
+                if value:
+                    return value
+            return self._pin_db_iv(symbol, lo, end)
+
+        for series, strike in self._pin_strikes.items():
+            values = [v for v in (iv_of(cp, strike) for cp in self.PIN_SERIES[series]) if v]
+            if values:
+                self.pin_raw[series][ix] = sum(values) / len(values)
+
+        pins = self._pin_strikes
+        p_prev, c_prev, a_prev = self.get_prev_day_option_iv(
+            bar.vt_symbol, OptionPrevIvType.SAME_STRIKE,
+            pins.get("put", 0), pins.get("call", 0), pins.get("atm", 0), ref_dt,
+        )
+        p2_prev, c2_prev, _ = self.get_prev_day_option_iv(
+            bar.vt_symbol, OptionPrevIvType.SAME_STRIKE,
+            pins.get("p2", 0), pins.get("c2", 0), pins.get("atm", 0), ref_dt,
+        )
+        for series, prev in (
+            ("atm", a_prev), ("put", p_prev), ("call", c_prev),
+            ("p2", p2_prev), ("c2", c2_prev),
+        ):
+            value = self.pin_raw[series].get(ix)
+            if value and prev:
+                self.pin_diff[series][ix] = value - prev * 100.0
+
+    def _is_live_bar(self, ix: int) -> bool:
+        """形成中の最新の足か（立会中で、足の終わりがまだ来ていない）。"""
+        if ix != self._manager.get_count() - 1:
+            return False
+        window = self._bar_window(ix)
+        now: datetime = datetime.now(DB_TZ)
+        return window is not None and window[1] > now and jpx_market_open(datetime.now())
+
+    def _init_pinned(self, bars: list[BarData], dt: datetime) -> None:
+        """行使価格を最新の足に固定し、15分足を読んで全部の足に付ける。"""
+        self._clear_pinned()
+        if not bars:
+            return
+        self._anchor_pinned(bars[-1])
+        if not self._pin_strikes:
+            return
+        def aware(value: datetime) -> datetime:
+            return value.replace(tzinfo=DB_TZ) if value.tzinfo is None else value
+
+        cutoff: datetime = datetime.now(DB_TZ) - timedelta(days=self.PIN_HISTORY_DAYS)
+        self._load_pinned_iv(bars[-1].vt_symbol, aware(bars[0].datetime))
+        for n, bar in enumerate(bars):
+            if aware(bar.datetime) < cutoff:
+                continue
+            ref_dt: datetime = dt if self.fixed_reference else bar.datetime
+            self._compute_pinned(n, ref_dt, self._is_live_bar(n))
+
+    def set_line_kinds(self, delta: bool, pinned: bool) -> None:
+        """デルタ線 / ピン留め線のどちらを（両方を）出すか。"""
+        if (self.show_delta_lines, self.show_pinned) == (delta, pinned):
+            return
+        self.show_delta_lines = delta
+        turned_on: bool = pinned and not self.show_pinned
+        self.show_pinned = pinned
+        if turned_on and self.eris_p_iv:
+            bars = self._manager.get_all_bars()
+            self._init_pinned(bars, datetime.now(DB_TZ))
+        self.iv_ranges.clear()
+        self._invalidate()
+        self.refresh_y_range()
+
+    # 描くかどうか（系列のチェック × デルタ線のチェック）
+    @property
+    def draw_atm(self) -> bool:
+        return self.show_atm and self.show_delta_lines
+
+    @property
+    def draw_put(self) -> bool:
+        return self.show_put and self.show_delta_lines
+
+    @property
+    def draw_call(self) -> bool:
+        return self.show_call and self.show_delta_lines
+
+    @property
+    def draw_d002_put(self) -> bool:
+        return self.show_delta002_put and self.show_delta_lines
+
+    @property
+    def draw_d002_call(self) -> bool:
+        return self.show_delta002_call and self.show_delta_lines
+
+    def pin_specs(self) -> list[tuple[str, tuple, str]]:
+        """出すピン留め線: (系列, 色, 札)。色はデルタ線と同じ。"""
+        if not self.show_pinned or not self._pin_strikes:
+            return []
+        specs: list[tuple[str, tuple, str]] = []
+        for series, color, tag, shown in (
+            ("atm", WHITE_COLOR, "A固", self.show_atm),
+            ("put", DOWN_COLOR, "P固", self.show_put),
+            ("call", RED_COLOR, "C固", self.show_call),
+            ("p2", BLUE_COLOR, "P2固", self.show_delta002_put),
+            ("c2", YELLOW_COLOR, "C2固", self.show_delta002_call),
+        ):
+            if shown and series in self._pin_strikes:
+                specs.append((series, color, tag))
+        return specs
 
     def reload_prev_day_data(self) -> None:
         """Re-read the previous session's IVs after OptionMaster reloaded them.
@@ -448,9 +716,14 @@ class IvItem(ChartItem):
                 # atm_iv 年率から日率に変換
                 self.atm_iv_daily[n] = iv * 100.0 / (252 ** 0.5) if iv is not None and iv != 0 else 0
                 self.sigma_values[n] = self._futures_sigma(bar)
+                self.sigma_plot[n] = self._futures_sigma_height(bar)
 
                 iv = bar.n225_vi
                 self.n225_vi[n] = (iv - prev_n225_vi) if iv is not None and iv != 0 and prev_n225_vi else 0
+
+            # ピン留め線: 行使価格を最新の足に固定し、全部の足に付ける
+            if self.show_pinned:
+                self._init_pinned(bars, dt)
 
         new_bar = True if ix not in self.eris_p_iv else False
         update = False
@@ -518,9 +791,15 @@ class IvItem(ChartItem):
             # atm_iv 年率から日率に変換
             self.atm_iv_daily[ix] = iv * 100.0 / (252 ** 0.5) if iv is not None and iv != 0 else 0
             self.sigma_values[ix] = self._futures_sigma(bar)
+            self.sigma_plot[ix] = self._futures_sigma_height(bar)
 
             iv = bar.n225_vi
             self.n225_vi[ix] = (iv - prev_n225_vi) if iv is not None and iv != 0 and prev_n225_vi else 0
+
+            # ピン留め線の最新の足: 形成中ならチェーンの今のIV（ティック更新）。
+            # 行使価格は付け直さない（付け直しは履歴の読み直し／再表示で）。
+            if self.show_pinned and self._pin_strikes:
+                self._compute_pinned(ix, ref_dt, self._is_live_bar(ix))
 
         # Return if already calcualted
         if ix in self.eris_p_iv:
@@ -541,23 +820,23 @@ class IvItem(ChartItem):
         # bar's, the same-strike day-over-day diff is comparing a DIFFERENT
         # strike, so the jump is not a genuine IV move — we flag it (see below).
         series_points: list[tuple[float, float | None, QtGui.QPen, QtGui.QBrush, Dict[int, int]]] = []
-        if self.show_put:
+        if self.draw_put:
             series_points.append(
                 (p_iv, self.eris_p_iv.get(ix - 1), self.ask_pen, self.ask_brush, self.eris_p_strike)
             )
-        if self.show_call:
+        if self.draw_call:
             series_points.append(
                 (c_iv, self.eris_c_iv.get(ix - 1), self.bid_pen, self.bid_brush, self.eris_c_strike)
             )
-        if self.show_delta002_put:
+        if self.draw_d002_put:
             series_points.append(
                 (d002_p_iv, self.delta002_p_iv.get(ix - 1), self.delta002_p_pen, self.delta002_p_brush, self.delta002_p_strike)
             )
-        if self.show_delta002_call:
+        if self.draw_d002_call:
             series_points.append(
                 (d002_c_iv, self.delta002_c_iv.get(ix - 1), self.delta002_c_pen, self.delta002_c_brush, self.delta002_c_strike)
             )
-        if self.show_atm:
+        if self.draw_atm:
             series_points.append(
                 (atm_iv, self.atm_iv.get(ix - 1), self.atm_pen, self.atm_brush, self.eris_a_strike)
             )
@@ -569,7 +848,7 @@ class IvItem(ChartItem):
         if self.show_sigma:
             # σは行使価格に紐づかないので、行使価格変更の破線は付けない
             series_points.append(
-                (self.sigma_values.get(ix, 0.0), self.sigma_values.get(ix - 1),
+                (self.sigma_plot.get(ix, 0.0), self.sigma_plot.get(ix - 1),
                  self.sigma_pen, self.sigma_brush, {})
             )
         if self.show_vi:
@@ -677,6 +956,35 @@ class IvItem(ChartItem):
                 ix - half, min(0.0, value), half * 2, abs(value)
             ))
 
+        # ピン留め線（固定行使価格）: デルタ線と同じ色の破線＋点。棒モードでも
+        # 線で描く（棒を重ねると読めないため）。銘柄は変わらないので行使価格
+        # 変更の印は無い。基準固定OFFで基準が入れ替わる足では線を切る。
+        pin_ref_break: bool = bool(
+            not self.fixed_reference and own_reference and previous_own
+            and own_reference != previous_own
+        )
+        for series, color, _tag in self.pin_specs():
+            value = self.pin_diff[series].get(ix)
+            if value is None:
+                continue
+            prev_value = self.pin_diff[series].get(ix - 1)
+            if prev_value is not None and not pin_ref_break:
+                pin_pen: QtGui.QPen = pg.mkPen(color=color)
+                pin_pen.setWidthF(1.5)
+                pin_pen.setCosmetic(True)
+                pin_pen.setStyle(QtCore.Qt.PenStyle.DashLine)
+                painter.setPen(pin_pen)
+                painter.drawLine(
+                    QtCore.QPointF(ix - 1, prev_value), QtCore.QPointF(ix, value)
+                )
+            pin_dot: QtGui.QPen = pg.mkPen(color=color)
+            pin_dot.setWidthF(2.0)
+            pin_dot.setCosmetic(True)
+            painter.setPen(pin_dot)
+            painter.drawLine(
+                QtCore.QPointF(ix - 0.12, value), QtCore.QPointF(ix + 0.12, value)
+            )
+
         # σの段（±0.5σ … ±3.0σ）は全部引く（エントリー判定の前日比IVと
         # 同じ）。軸は ±0.5σ までしか広げないので、外の段は見えないだけ。
         # 見た目もエントリー判定と同じ: 白の破線、±0.5σ は濃く、外の段は薄く。
@@ -740,6 +1048,19 @@ class IvItem(ChartItem):
             return 0.0
         return (bar.close_price - base) / (base * iv / (252 ** 0.5))
 
+    @staticmethod
+    def _futures_sigma_height(bar: BarData) -> float:
+        """先物σを前日比IVのパネルに描く高さ（σ × IVの1σ）。
+
+        σ × ATM IV(%) / √252 を約分すると先物の前日比(%)になる。σ帯と同じ
+        物差しなので、先物 +1.0σ は IV の +1.0σ帯の上に乗る。基準が無い足は 0。
+        """
+        base: float = bar.pre_close or 0.0
+        iv: float = getattr(bar, "atm_iv", 0) or 0.0
+        if base <= 0 or iv <= 0:
+            return 0.0
+        return (bar.close_price - base) / base * 100.0
+
     def _values_in(self, data: Dict[int, float], first: int, last: int) -> list[float]:
         """[first, last] のバーの値。位置ではなくキーで引く。
 
@@ -757,15 +1078,15 @@ class IvItem(ChartItem):
         という状態をそのまま検出できる。
         """
         series: list[tuple[Dict[int, float], bool]] = [
-            (self.eris_p_iv, self.show_put),
-            (self.eris_c_iv, self.show_call),
-            (self.atm_iv, self.show_atm),
+            (self.eris_p_iv, self.draw_put),
+            (self.eris_c_iv, self.draw_call),
+            (self.atm_iv, self.draw_atm),
             (self.atm_level_iv, self.show_atm_level),
-            (self.sigma_values, self.show_sigma),
+            (self.sigma_plot, self.show_sigma),
             (self.n225_vi, self.show_vi),
-            (self.delta002_p_iv, self.show_delta002_put),
-            (self.delta002_c_iv, self.show_delta002_call),
-        ]
+            (self.delta002_p_iv, self.draw_d002_put),
+            (self.delta002_c_iv, self.draw_d002_call),
+        ] + [(self.pin_diff[s], True) for s, _c, _t in self.pin_specs()]
         self._fill_range(first, last)
         values: list[float] = []
         for data, shown in series:
@@ -837,14 +1158,25 @@ class IvItem(ChartItem):
         atm_iv_daily_min = -atm_iv_daily_max        # atm_iv_daily lower line
 
         level_values = self._values_in(self.atm_level_iv, min_ix, max_ix) or [0.0]
-        sigma_vals = self._values_in(self.sigma_values, min_ix, max_ix) or [0.0]
+        sigma_vals = self._values_in(self.sigma_plot, min_ix, max_ix) or [0.0]
 
         # σバンド（atm_iv_daily）はATMの表示に関係なく引くので常に入れるが、
         # ATMの棒自体は非表示なら軸を決めない（見えていない系列で軸が広がると、
         # 表示中の棒が潰れてしまう）。
-        min_candidates: list[float] = [p_iv_min, c_iv_min, atm_iv_daily_min]
-        max_candidates: list[float] = [p_iv_max, c_iv_max, atm_iv_daily_max]
-        if self.show_atm:
+        min_candidates: list[float] = [atm_iv_daily_min]
+        max_candidates: list[float] = [atm_iv_daily_max]
+        if self.draw_put:
+            min_candidates.append(p_iv_min)
+            max_candidates.append(p_iv_max)
+        if self.draw_call:
+            min_candidates.append(c_iv_min)
+            max_candidates.append(c_iv_max)
+        for series, _color, _tag in self.pin_specs():
+            pin_values = self._values_in(self.pin_diff[series], min_ix, max_ix)
+            if pin_values:
+                min_candidates.append(min(pin_values))
+                max_candidates.append(max(pin_values))
+        if self.draw_atm:
             min_candidates.append(atm_iv_min)
             max_candidates.append(atm_iv_max)
         if self.show_atm_level:
@@ -857,10 +1189,10 @@ class IvItem(ChartItem):
             vi_vals = self._values_in(self.n225_vi, min_ix, max_ix) or [0.0]
             min_candidates.append(min(vi_vals))
             max_candidates.append(max(vi_vals))
-        if self.show_delta002_put:
+        if self.draw_d002_put:
             min_candidates.append(d002_p_min)
             max_candidates.append(d002_p_max)
-        if self.show_delta002_call:
+        if self.draw_d002_call:
             min_candidates.append(d002_c_min)
             max_candidates.append(d002_c_max)
         min_iv = min(min_candidates)
@@ -1136,18 +1468,25 @@ class IvItem(ChartItem):
         step: int = max(1, math.ceil(visible / 40))
 
         specs: list[tuple[Dict[int, float], tuple, bool]] = [
-            (self.atm_iv, WHITE_COLOR, self.show_atm),
+            (self.atm_iv, WHITE_COLOR, self.draw_atm),
             (self.atm_level_iv, SPRING_GREEN_COLOR, self.show_atm_level),
-            (self.sigma_values, YELLOW_COLOR, self.show_sigma),
+            (self.sigma_plot, YELLOW_COLOR, self.show_sigma),
             (self.n225_vi, MAGENTA_COLOR, self.show_vi),
-            (self.eris_p_iv, DOWN_COLOR, self.show_put),
-            (self.eris_c_iv, RED_COLOR, self.show_call),
+            (self.eris_p_iv, DOWN_COLOR, self.draw_put),
+            (self.eris_c_iv, RED_COLOR, self.draw_call),
+        ] + [
+            (self.pin_diff[series], color, True)
+            for series, color, _tag in self.pin_specs()
         ]
 
-        entries: list[tuple[int, float, tuple]] = []
+        # (足, 高さ, 数字, 色)。先物σだけ高さ（sigma_plot）と数字（σ）が違う。
+        entries: list[tuple[int, float, float, tuple]] = []
         for ix in range(first, last + 1, step):
             vals = [
-                (value_map[ix], color)
+                (value_map[ix],
+                 self.sigma_values.get(ix, 0.0)
+                 if value_map is self.sigma_plot else value_map[ix],
+                 color)
                 for value_map, color, shown in specs
                 if shown and ix in value_map and value_map[ix]
             ]
@@ -1156,11 +1495,11 @@ class IvItem(ChartItem):
             pos = [t for t in vals if t[0] > 0]
             neg = [t for t in vals if t[0] < 0]
             if pos:
-                v, color = max(pos, key=lambda t: t[0])
-                entries.append((ix, v, color))
+                v, shown_v, color = max(pos, key=lambda t: t[0])
+                entries.append((ix, v, shown_v, color))
             if neg:
-                v, color = min(neg, key=lambda t: t[0])
-                entries.append((ix, v, color))
+                v, shown_v, color = min(neg, key=lambda t: t[0])
+                entries.append((ix, v, shown_v, color))
 
         while len(self._extreme_labels) < len(entries):
             lbl = pg.TextItem(anchor=(0.5, 1.0))
@@ -1172,11 +1511,11 @@ class IvItem(ChartItem):
             if i >= len(entries):
                 lbl.hide()
                 continue
-            ix, value, color = entries[i]
+            ix, value, shown_value, color = entries[i]
             # above a positive bar, below a negative one
             lbl.setAnchor((0.5, 1.0) if value > 0 else (0.5, 0.0))
             lbl.setColor(color)
-            lbl.setText(f"{value:+.2f}")
+            lbl.setText(f"{shown_value:+.2f}")
             lbl.setPos(ix, value)
             lbl.show()
 
@@ -1407,15 +1746,15 @@ class IvItem(ChartItem):
         # (value map, strike map, colour) per drawn series — a hidden series
         # must not leave a label pointing at a bar that is not there.
         specs: list[tuple[Dict[int, float], Dict[int, int], tuple]] = []
-        if self.show_put:
+        if self.draw_put:
             specs.append((self.eris_p_iv, self.eris_p_strike, DOWN_COLOR))
-        if self.show_call:
+        if self.draw_call:
             specs.append((self.eris_c_iv, self.eris_c_strike, RED_COLOR))
-        if self.show_atm:
+        if self.draw_atm:
             specs.append((self.atm_iv, self.eris_a_strike, WHITE_COLOR))
-        if self.show_delta002_put:
+        if self.draw_d002_put:
             specs.append((self.delta002_p_iv, self.delta002_p_strike, BLUE_COLOR))
-        if self.show_delta002_call:
+        if self.draw_d002_call:
             specs.append((self.delta002_c_iv, self.delta002_c_strike, YELLOW_COLOR))
 
         # Collect (ix, value, colour, prev_strike, now_strike) for roll bars.
@@ -1462,14 +1801,25 @@ class IvItem(ChartItem):
         last_ix: int = max(self.eris_p_iv.keys())
         # (key, data dict, colour, short tag, visible)
         specs: list[tuple[str, Dict[int, float], tuple, str, bool]] = [
-            ("eris_p", self.eris_p_iv, DOWN_COLOR, "P", self.show_put),
-            ("eris_c", self.eris_c_iv, RED_COLOR, "C", self.show_call),
-            ("atm", self.atm_iv, WHITE_COLOR, "A", self.show_atm),
+            ("eris_p", self.eris_p_iv, DOWN_COLOR, "P", self.draw_put),
+            ("eris_c", self.eris_c_iv, RED_COLOR, "C", self.draw_call),
+            ("atm", self.atm_iv, WHITE_COLOR, "A", self.draw_atm),
             ("atm_level", self.atm_level_iv, SPRING_GREEN_COLOR, "面", self.show_atm_level),
-            ("d002_p", self.delta002_p_iv, BLUE_COLOR, "P2", self.show_delta002_put),
-            ("d002_c", self.delta002_c_iv, YELLOW_COLOR, "C2", self.show_delta002_call),
+            ("d002_p", self.delta002_p_iv, BLUE_COLOR, "P2", self.draw_d002_put),
+            ("d002_c", self.delta002_c_iv, YELLOW_COLOR, "C2", self.draw_d002_call),
             ("vi", self.n225_vi, MAGENTA_COLOR, "VI", self.show_vi),
         ]
+        # ピン留め線の札（「固」付き）。出していない系列の札は隠す。
+        shown_pins: set[str] = {s for s, _c, _t in self.pin_specs()}
+        for series, color, tag in (
+            ("atm", WHITE_COLOR, "A固"), ("put", DOWN_COLOR, "P固"),
+            ("call", RED_COLOR, "C固"), ("p2", BLUE_COLOR, "P2固"),
+            ("c2", YELLOW_COLOR, "C2固"),
+        ):
+            specs.append((
+                "pin_" + series, self.pin_diff[series], color, tag,
+                series in shown_pins,
+            ))
 
         for key, data, color, tag, visible in specs:
             label = self._value_labels.get(key)
@@ -1520,16 +1870,16 @@ class IvItem(ChartItem):
             label.setZValue(5)     # P・C の札の奥
             self._now_sigma_label = label
 
-        # σの値そのものを高さにする。PUT/CALL の前日比IVと同じ高さの物差しで
-        # 並ぶので、どちらが先行しているかを目で比べられる（単位は σ と
-        # IVポイントで違うが、見比べるための置き方）。軸の外に出たときは
-        # 端で止めて、はみ出していることを矢印で示す。
+        # 高さは σ × IVの1σ（線と同じ sigma_plot の物差し）、数字はσ。
+        # IVのσ帯の同じ段に並ぶ。軸の外に出たときは端で止めて、
+        # はみ出していることを矢印で示す。
         text: str = f"{sigma:+.2f}"
-        pos_y: float = sigma
+        height: float = (bar.close_price - base) / base * 100.0
+        pos_y: float = height
         y_low, y_high = vb.viewRange()[1]
-        if sigma > y_high:
+        if height > y_high:
             pos_y, text = y_high, f"↑{text}"
-        elif sigma < y_low:
+        elif height < y_low:
             pos_y, text = y_low, f"↓{text}"
 
         label = self._now_sigma_label
@@ -1581,16 +1931,26 @@ class IvItem(ChartItem):
 
             # Δ0.02 lines only when the toolbar checkbox is enabled.
             words: list = []
-            if self.show_delta002_put:
+            if self.draw_d002_put:
                 words.append(put002)
-            words += [put, atm, call]
+            if self.show_delta_lines:
+                words += [put, atm, call]
+            # ピン留め線: 固定した行使価格、その銘柄のIV、前日比
+            for series, _color, tag in self.pin_specs():
+                diff = self.pin_diff[series].get(ix)
+                raw = self.pin_raw[series].get(ix)
+                diff_str = f"{diff:+.2f}" if diff is not None else "---"
+                raw_str = f"{raw:.2f}%" if raw is not None else "---"
+                words.append(
+                    f"{tag}({self._pin_strikes[series]}) {diff_str}  IV {raw_str}"
+                )
             if self.show_atm_level:
                 words.append(level)
             if self.show_sigma:
                 words.append(f"先物σ黄 {self.sigma_values.get(ix, 0.0):+.2f}")
             if self.show_vi:
                 words.append(f"日経VI紫 {self.n225_vi.get(ix, 0.0):+.2f}")
-            if self.show_delta002_call:
+            if self.draw_d002_call:
                 words.append(call002)
 
             if self.fixed_reference:
@@ -1620,9 +1980,11 @@ class IvItem(ChartItem):
         self.atm_iv.clear()
         self.atm_level_iv.clear()
         self.sigma_values.clear()
+        self.sigma_plot.clear()
         self.n225_vi.clear()
         self._prev_vi_cache.clear()
         self.prev_ref_dates.clear()
         self.own_ref_dates.clear()
         self.iv_ranges.clear()
+        self._clear_pinned()
         super().clear_all()
