@@ -23,6 +23,10 @@ from vnpy_optionmaster.engine import OptionEngine
 from vnpy_optionmaster.base import APP_NAME as OPTION_APP_NAME
 
 
+# 前日比IVの0の線（エントリー判定の前日比IVと同じ色）
+ZERO_LINE_COLOR = (170, 170, 170)
+
+
 class IvAxisItem(pg.AxisItem):
     """前日比IVの目盛り。見える幅が狭いうちは0.5刻みで数値を振る。
 
@@ -93,9 +97,11 @@ class IvItem(ChartItem):
         self.session_pen: QtGui.QPen = pg.mkPen(color=GREY_COLOR, width=PEN_WIDTH)
         self.session_pen.setStyle(QtCore.Qt.DashLine)
 
-        # 0 baseline: yellow dotted, matching CandleItem's base line
-        self.zero_pen: QtGui.QPen = pg.mkPen(color=YELLOW_COLOR, width=PEN_WIDTH)
-        self.zero_pen.setStyle(QtCore.Qt.DotLine)
+        # 0の線: 灰色の実線。黄色の点線だと Δ0.02 C（黄）やσの白い破線と
+        # 紛れ、足ごとの短い線分では点の模様も途切れて見えにくかった。
+        # 棒・線を描いた後に重ねるので、棒の下に隠れない。
+        self.zero_pen: QtGui.QPen = pg.mkPen(color=ZERO_LINE_COLOR, width=1.5)
+        self.zero_pen.setCosmetic(True)
 
         # delta 0.02 pens/brushes — distinct hues so they stand out from eris bars
         self.delta002_p_pen: QtGui.QPen = pg.mkPen(color=BLUE_COLOR, width=PEN_WIDTH)
@@ -872,13 +878,6 @@ class IvItem(ChartItem):
                 QtCore.QPointF(ix - 0.5, 999999),
             )
 
-        # 0 baseline
-        painter.setPen(self.zero_pen)
-        painter.drawLine(
-            QtCore.QPointF(ix - 0.5, 0),
-            QtCore.QPointF(ix + 0.5, 0),
-        )
-
         # Each series is a bar from 0 to its value, drawn the way the
         # エントリー判定 chart draws them: a translucent fill so an overlapped
         # bar still shows through, a solid outline for identity, the SHORTEST
@@ -984,6 +983,13 @@ class IvItem(ChartItem):
             painter.drawLine(
                 QtCore.QPointF(ix - 0.12, value), QtCore.QPointF(ix + 0.12, value)
             )
+
+        # 0の線（棒・線の上に重ねる）
+        painter.setPen(self.zero_pen)
+        painter.drawLine(
+            QtCore.QPointF(ix - 0.5, 0),
+            QtCore.QPointF(ix + 0.5, 0),
+        )
 
         # σの段（±0.5σ … ±3.0σ）は全部引く（エントリー判定の前日比IVと
         # 同じ）。軸は ±0.5σ までしか広げないので、外の段は見えないだけ。
