@@ -33,6 +33,18 @@ from ..engine import APP_NAME, EVENT_CHART_HISTORY, ChartWizardEngine
 
 # Persisted manual (範囲) trend lines, keyed by vt_symbol → [[start_iso, end_iso], ...].
 TRENDLINE_SETTING_FILENAME = "chartwizard_trendlines.json"
+PANEL_RATIO_SETTING_FILENAME = "chartwizard_panel_ratio.json"
+
+# 先物 : 前日比IV のパネルの高さの比（表示名, 先物の取り分）。エントリー判定の
+# 「高さ」と同じ選択肢。標準は今の並び（手を加えない）。
+PANEL_RATIOS: list[tuple[str, float]] = [
+    ("標準", 0.0),
+    ("50:50", 0.50),
+    ("45:55", 0.45),
+    ("40:60", 0.40),
+    ("35:65", 0.35),
+    ("30:70", 0.30),
+]
 
 
 class CustomChartWidget(ChartWidget):
@@ -172,18 +184,12 @@ class ChartWizardWidget(QtWidgets.QWidget):
         self.interval_combo.view().setMinimumWidth(80)
         for interval in [
             Interval.MINUTE,
-            Interval.MINUTE3,
             Interval.MINUTE5,
-            Interval.MINUTE10,
             Interval.MINUTE15,
-            Interval.MINUTE20,
             Interval.MINUTE30,
             Interval.HOUR,
             Interval.HOUR2,
             Interval.HOUR4,
-            Interval.HOUR8,
-            Interval.HOUR12,
-            Interval.DAILY,
         ]:
             self.interval_combo.addItem(interval.value, interval)
         self.interval_combo.setCurrentIndex(
@@ -199,18 +205,18 @@ class ChartWizardWidget(QtWidgets.QWidget):
         self.button: QtWidgets.QPushButton = QtWidgets.QPushButton("新規チャート")
         self.button.clicked.connect(self.new_chart)
 
-        # Toggle the delta 0.02 (d002) put/call IV series on the IV subplot.
+        # Toggle the delta 0.15P/0.08C (d002) put/call IV series on the IV subplot.
         # Δ0.1 と同じく、プットとコールを別々に出し入れする。
-        self.d002_put_check: QtWidgets.QCheckBox = QtWidgets.QCheckBox("Δ0.02Put")
-        self.d002_call_check: QtWidgets.QCheckBox = QtWidgets.QCheckBox("Δ0.02Call")
+        self.d002_put_check: QtWidgets.QCheckBox = QtWidgets.QCheckBox("Δ0.15Put")
+        self.d002_call_check: QtWidgets.QCheckBox = QtWidgets.QCheckBox("Δ0.08Call")
         for box in (self.d002_put_check, self.d002_call_check):
             box.setChecked(False)
-            box.setToolTip("Δ0.02（Δ0.1より外側のウィング）の前日比IV")
+            box.setToolTip("プットΔ0.15 / コールΔ0.08 の前日比IV")
             box.toggled.connect(self._on_d002_toggled)
 
         # IV subplot: which series are drawn and how solid their fills are.
         self.iv_atm_check: QtWidgets.QCheckBox = QtWidgets.QCheckBox("ATM")
-        # Put / Call は Δ0.1 の系列。隣の Δ0.02 と並ぶので、どちらのデルタか
+        # Put / Call は Δ0.1 の系列。隣の Δ0.15P/0.08C と並ぶので、どちらのデルタか
         # 分かるように札にも入れておく。
         self.iv_put_check: QtWidgets.QCheckBox = QtWidgets.QCheckBox("Δ0.1Put")
         self.iv_call_check: QtWidgets.QCheckBox = QtWidgets.QCheckBox("Δ0.1Call")
@@ -264,19 +270,19 @@ class ChartWizardWidget(QtWidgets.QWidget):
         self.iv_line_check.toggled.connect(self._on_iv_line_toggled)
 
         # デルタ線 / ピン留め線（エントリー判定と同じ切替）。どの系列を出すかは
-        # ATM / Δ0.1 / Δ0.02 のチェックに従い、こちらは線の種類を選ぶ。
+        # ATM / Δ0.1 / Δ0.15P/0.08C のチェックに従い、こちらは線の種類を選ぶ。
         self.iv_delta_lines_check: QtWidgets.QCheckBox = QtWidgets.QCheckBox("デルタ線")
-        self.iv_delta_lines_check.setChecked(True)
+        self.iv_delta_lines_check.setChecked(False)
         self.iv_delta_lines_check.setToolTip(
-            "ATM / Δ0.1 / Δ0.02 のデルタ線（足ごとにその時のΔで行使価格を\n"
+            "ATM / Δ0.1 / Δ0.15P/0.08C のデルタ線（足ごとにその時のΔで行使価格を\n"
             "選び直す線）の表示/非表示。ピン留め線だけ見たいときにOFF。"
         )
         self.iv_pinned_check: QtWidgets.QCheckBox = QtWidgets.QCheckBox("ピン留め")
-        self.iv_pinned_check.setChecked(False)
+        self.iv_pinned_check.setChecked(True)
         self.iv_pinned_check.setToolTip(
-            "ピン留め線（固定行使価格）。最新の足の ATM / Δ0.1 / Δ0.02 の行使価格に\n"
+            "ピン留め線（固定行使価格）。最新の足の ATM / Δ0.1 / Δ0.15P/0.08C の行使価格に\n"
             "固定し、その銘柄の前日比IVを追います（破線）。過去の値はDBの15分足\n"
-            f"（直近{IvItem.PIN_HISTORY_DAYS}日）、形成中の足はティックでOptionMasterの\n"
+            "（表示期間すべて）、形成中の足はティックでOptionMasterの\n"
             "チェーンから更新します。行使価格は「新規チャート」や基準固定の切替で\n"
             "付け直します。※15分足より細かい足では、その足を含む15分足の値です。"
         )
@@ -293,6 +299,21 @@ class ChartWizardWidget(QtWidgets.QWidget):
             "IVバーの塗りの不透明度。小さいほど重なった系列が透けて見えます。"
         )
         self.iv_alpha_spin.valueChanged.connect(self._on_iv_alpha_changed)
+
+        # 先物 : IV のパネルの高さの比（エントリー判定の「高さ」と同じ選択肢）。
+        # 標準は今の並び（足の高さは成り行き、IVは最大800px）のまま。
+        self.panel_ratio_combo: QtWidgets.QComboBox = QtWidgets.QComboBox()
+        for name, share in PANEL_RATIOS:
+            self.panel_ratio_combo.addItem(name, share)
+        self.panel_ratio_combo.setToolTip(
+            "先物 : 前日比IV のパネルの高さの比。\n"
+            "標準から、前日比IVを高く・先物を低くする向きに選べます。"
+        )
+        saved_ratio: dict = load_json(PANEL_RATIO_SETTING_FILENAME) or {}
+        ratio_index: int = self.panel_ratio_combo.findText(saved_ratio.get("panel_ratio", ""))
+        if ratio_index >= 0:
+            self.panel_ratio_combo.setCurrentIndex(ratio_index)
+        self.panel_ratio_combo.currentIndexChanged.connect(self._on_panel_ratio_changed)
 
         # 比較先の営業日数。1 = 前日比（毎日0から描き直される）。数日単位で
         # IV水準がどちらに動いたかを見たいときに増やす。
@@ -393,8 +414,8 @@ class ChartWizardWidget(QtWidgets.QWidget):
         hbox.addWidget(self.iv_level_check)
         hbox.addWidget(self.iv_sigma_check)
         hbox.addWidget(self.iv_vi_check)
-        # Δ0.02 は Δ0.1 の外側のウィングなので、IV系列の並びの最後へ
-        # （エントリー判定と同じ順番: ATM / Δ0.1 / 面 / σ / Δ0.02）
+        # Δ0.15P/0.08C は IV系列の並びの最後へ
+        # （エントリー判定と同じ順番: ATM / Δ0.1 / 面 / σ / Δ0.15P/0.08C）
         hbox.addWidget(self.d002_put_check)
         hbox.addWidget(self.d002_call_check)
         hbox.addWidget(self.iv_delta_lines_check)
@@ -402,6 +423,8 @@ class ChartWizardWidget(QtWidgets.QWidget):
         hbox.addWidget(self.iv_line_check)
         hbox.addWidget(QtWidgets.QLabel("透明度"))
         hbox.addWidget(self.iv_alpha_spin)
+        hbox.addWidget(QtWidgets.QLabel("高さ"))
+        hbox.addWidget(self.panel_ratio_combo)
         hbox.addWidget(self.trend_check)
         hbox.addWidget(self.cursor_check)
         hbox.addWidget(self.last_price_check)
@@ -447,7 +470,7 @@ class ChartWizardWidget(QtWidgets.QWidget):
 
         # set IvItem prev iv type
         chart._items["otm_strike_iv"].prev_iv_type = OptionPrevIvType.SAME_STRIKE
-        # apply the current Δ0.02 toggle state to the new chart's IvItem
+        # apply the current Δ0.15P/0.08C toggle state to the new chart's IvItem
         chart._items["otm_strike_iv"].show_delta002_put = self.d002_put_check.isChecked()
         chart._items["otm_strike_iv"].show_delta002_call = self.d002_call_check.isChecked()
         # apply the current strike-roll label toggle state
@@ -488,10 +511,55 @@ class ChartWizardWidget(QtWidgets.QWidget):
         candle_plot.scene().sigMouseClicked.connect(
             lambda ev, c=chart: self._on_scene_clicked(c, ev)
         )
+        self._apply_panel_ratio(chart)
         return chart
 
+    def _on_panel_ratio_changed(self, _index: int) -> None:
+        """「高さ」を変えたら、開いているチャートすべてに当てて保存する。"""
+        for chart in self.charts.values():
+            self._apply_panel_ratio(chart)
+        save_json(
+            PANEL_RATIO_SETTING_FILENAME,
+            {"panel_ratio": self.panel_ratio_combo.currentText()},
+        )
+
+    def _apply_panel_ratio(self, chart: ChartWidget) -> None:
+        """先物（candle）と IV（otm_strike_iv）の行の高さを選んだ比にする。
+
+        枚数（volume）は最大100pxのまま、残りを先物とIVで分ける。標準は
+        手を加えない元の並び（IVは最大800px）に戻す。
+        """
+        layout: pg.GraphicsLayout = chart._layout
+        grid: QtWidgets.QGraphicsGridLayout = layout.layout
+        candle_plot: pg.PlotItem = chart._plots["candle"]
+        iv_plot: pg.PlotItem = chart._plots["otm_strike_iv"]
+        volume_plot: pg.PlotItem = chart._plots["volume"]
+
+        def row_of(plot: pg.PlotItem) -> int:
+            return layout.items[plot][0][0]
+
+        if self.panel_ratio_combo.currentIndex() <= 0:
+            # 伸び方は3行とも同じ（Qt は stretch を「未設定」に戻せず、0 を
+            # 入れると伸びなくなるので 1 にそろえる。何も設定しない状態と同じ並び）。
+            for plot in (candle_plot, iv_plot, volume_plot):
+                grid.setRowStretchFactor(row_of(plot), 1)
+                plot.setPreferredHeight(-1)
+            iv_plot.setMaximumHeight(800)
+        else:
+            share: float = float(self.panel_ratio_combo.currentData())
+            # 伸び方（stretch）と基準の高さ（preferred）の両方を比にそろえると、
+            # 窓の高さによらず 先物:IV がその比になる。
+            iv_plot.setMaximumHeight(16777215)
+            candle_plot.setPreferredHeight(600.0 * share)
+            iv_plot.setPreferredHeight(600.0 * (1.0 - share))
+            grid.setRowStretchFactor(row_of(candle_plot), max(1, round(share * 1000)))
+            grid.setRowStretchFactor(row_of(iv_plot), max(1, round((1.0 - share) * 1000)))
+            grid.setRowStretchFactor(row_of(volume_plot), 0)
+        grid.invalidate()
+        layout.updateGeometry()
+
     def _on_d002_toggled(self, _checked: bool) -> None:
-        """Show/hide the Δ0.02 IV series on every open chart's IV subplot."""
+        """Show/hide the Δ0.15P/0.08C IV series on every open chart's IV subplot."""
         put: bool = self.d002_put_check.isChecked()
         call: bool = self.d002_call_check.isChecked()
         for chart in self.charts.values():

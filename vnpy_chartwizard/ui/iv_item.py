@@ -6,7 +6,7 @@ import math
 import pyqtgraph as pg
 
 from vnpy.chart.base import BAR_WIDTH, PEN_WIDTH, to_int, DOWN_COLOR, UP_COLOR, YELLOW_COLOR, WHITE_COLOR, BLUE_COLOR, \
-    GREEN_COLOR, ORANGE_COLOR, RED_COLOR, MAGENTA_COLOR, SPRING_GREEN_COLOR, \
+    GREEN_COLOR, ORANGE_COLOR, RED_COLOR, SPRING_GREEN_COLOR, \
     GREY_COLOR, IV_RANGE_WIDTH
 from vnpy.chart.item import (
     ChartItem, make_axis_tag, place_axis_tag, SIGMA_STEPS, make_sigma_pen,
@@ -25,6 +25,8 @@ from vnpy_optionmaster.base import APP_NAME as OPTION_APP_NAME
 
 # 前日比IVの0の線（エントリー判定の前日比IVと同じ色）
 ZERO_LINE_COLOR = (170, 170, 170)
+# 日経VIの線（エントリー判定の日経VIと同じ色 #ff40ff）
+VI_COLOR = (255, 64, 255)
 
 
 class IvAxisItem(pg.AxisItem):
@@ -75,9 +77,6 @@ class IvItem(ChartItem):
         "atm": ("C", "P"), "put": ("P",), "call": ("C",),
         "p2": ("P",), "c2": ("C",),
     }
-    # 15分足（全銘柄）を読むのは重いので、ピン留め線は直近この日数だけ描く。
-    # 行使価格を固定した線を何週間も遡っても、別の銘柄の話になるので十分。
-    PIN_HISTORY_DAYS: int = 7
 
     def __init__(self, manager: BarManager):
         """"""
@@ -97,13 +96,13 @@ class IvItem(ChartItem):
         self.session_pen: QtGui.QPen = pg.mkPen(color=GREY_COLOR, width=PEN_WIDTH)
         self.session_pen.setStyle(QtCore.Qt.DashLine)
 
-        # 0の線: 灰色の実線。黄色の点線だと Δ0.02 C（黄）やσの白い破線と
+        # 0の線: 灰色の実線。黄色の点線だと Δ0.08 C（黄）やσの白い破線と
         # 紛れ、足ごとの短い線分では点の模様も途切れて見えにくかった。
         # 棒・線を描いた後に重ねるので、棒の下に隠れない。
         self.zero_pen: QtGui.QPen = pg.mkPen(color=ZERO_LINE_COLOR, width=1.5)
         self.zero_pen.setCosmetic(True)
 
-        # delta 0.02 pens/brushes — distinct hues so they stand out from eris bars
+        # delta 0.15P/0.08C pens/brushes — distinct hues so they stand out from eris bars
         self.delta002_p_pen: QtGui.QPen = pg.mkPen(color=BLUE_COLOR, width=PEN_WIDTH)
         self.ask_pen: QtGui.QPen = pg.mkPen(color=DOWN_COLOR, width=PEN_WIDTH)
         self.atm_pen: QtGui.QPen = pg.mkPen(color=WHITE_COLOR, width=PEN_WIDTH)
@@ -124,8 +123,8 @@ class IvItem(ChartItem):
         self.sigma_pen: QtGui.QPen = pg.mkPen(color=YELLOW_COLOR, width=PEN_WIDTH)
         self.sigma_brush: QtGui.QBrush = pg.mkBrush(color=YELLOW_COLOR)
         # 日経VIの前日比（VIポイント）。エントリー判定と同じマゼンタ。
-        self.vi_pen: QtGui.QPen = pg.mkPen(color=MAGENTA_COLOR, width=PEN_WIDTH)
-        self.vi_brush: QtGui.QBrush = pg.mkBrush(color=MAGENTA_COLOR)
+        self.vi_pen: QtGui.QPen = pg.mkPen(color=VI_COLOR, width=PEN_WIDTH)
+        self.vi_brush: QtGui.QBrush = pg.mkBrush(color=VI_COLOR)
 
         self.iv_ranges: dict[tuple[int, int], tuple[float, float]] = {}
 
@@ -144,9 +143,9 @@ class IvItem(ChartItem):
         #           日をまたいだ水準の動きは見えない。
         self.fixed_reference: bool = True
 
-        # Whether the delta 0.02 (d002) put/call IV series are drawn and
+        # Whether the delta 0.15P/0.08C (d002) put/call IV series are drawn and
         # included in the y-range. Toggled from the chart toolbar checkbox.
-        # Δ0.02 はプット・コールを別々に切り替える（Δ0.1 と同じ扱い）。
+        # Δ0.15P/0.08C はプット・コールを別々に切り替える（Δ0.1 と同じ扱い）。
         self.show_delta002_put: bool = True
         self.show_delta002_call: bool = True
 
@@ -205,7 +204,7 @@ class IvItem(ChartItem):
         self.eris_p_iv: Dict[int, float] = {}
         self.eris_c_iv: Dict[int, float] = {}
 
-        # Delta 0.02 IV data
+        # Delta 0.15P/0.08C IV data
         self.delta002_p_strike: Dict[int, int] = {}
         self.delta002_c_strike: Dict[int, int] = {}
 
@@ -254,8 +253,8 @@ class IvItem(ChartItem):
         # ピン留め線: 最新の足の行使価格に固定し、その銘柄の前日比を追う
         # （IV時系列チャートのピン留めと同じ考え方）。どの系列を出すかは
         # show_atm / show_put / … に従い、こちらは線の種類を選ぶ。
-        self.show_delta_lines: bool = True
-        self.show_pinned: bool = False
+        self.show_delta_lines: bool = False
+        self.show_pinned: bool = True
         # 系列 → 固定した行使価格（キャッシュを作り直すときに付け直す）
         self._pin_strikes: Dict[str, int] = {}
         # 銘柄(vt_symbol) → {15分足の開始時刻: IV(%)}（DBの15m足）と並べた時刻
@@ -423,7 +422,7 @@ class IvItem(ChartItem):
         self._pin_strikes = {s: int(k) for s, k in strikes.items() if k}
 
     def _load_pinned_iv(self, vt_symbol: str, first_dt: datetime) -> None:
-        """固定した銘柄の15分足IV(%)をDBから読む（直近 PIN_HISTORY_DAYS 日）。
+        """固定した銘柄の15分足IV(%)をDBから読む（表示期間すべて）。
 
         DBの load_option_data は全銘柄を返すので、要る銘柄だけ残す。
         同じ銘柄の組で読み直すときは、前回の最後の時刻から読むだけにする
@@ -431,10 +430,9 @@ class IvItem(ChartItem):
         """
         symbols: set[str] = self._pin_symbols(vt_symbol)
         now: datetime = datetime.now(DB_TZ)
-        start: datetime = max(first_dt, now - timedelta(days=self.PIN_HISTORY_DAYS))
-        start = start - timedelta(minutes=15)
+        start: datetime = first_dt - timedelta(minutes=15)
 
-        key: tuple = (frozenset(symbols), start.date())
+        key: tuple = (frozenset(symbols), start)
         if key == self._pin_key and any(self._pin_iv.values()):
             last: datetime = max(max(v) for v in self._pin_iv.values() if v)
             query_start: datetime = last
@@ -443,19 +441,23 @@ class IvItem(ChartItem):
             self._pin_iv = {}
             query_start = start
 
-        try:
-            bars = get_database().load_option_data(
-                symbol="", exchange=Exchange.JPX, interval=Interval.MINUTE15,
-                start=query_start, end=now,
-            )
-        except Exception:
-            bars = []
-        for option_bar in bars:
-            if option_bar.vt_symbol not in symbols or not option_bar.iv:
-                continue
-            self._pin_iv.setdefault(option_bar.vt_symbol, {})[option_bar.datetime] = (
-                option_bar.iv * 100.0
-            )
+        # 銘柄ごとに読む（symbol, exchange, interval, datetime の索引が効く）。
+        # load_option_data は全銘柄の行を返すので重く、表示期間全体には使えなかった。
+        database = get_database()
+        for vt in symbols:
+            symbol: str = vt.rsplit(".", 1)[0]
+            try:
+                bars = database.load_bar_data(
+                    symbol=symbol, exchange=Exchange.JPX, interval=Interval.MINUTE15,
+                    start=query_start, end=now,
+                )
+            except Exception:
+                bars = []
+            for option_bar in bars:
+                if option_bar.iv:
+                    self._pin_iv.setdefault(vt, {})[option_bar.datetime] = (
+                        option_bar.iv * 100.0
+                    )
         self._pin_times = {s: sorted(v) for s, v in self._pin_iv.items()}
 
     def _bar_window(self, ix: int) -> tuple[datetime, datetime] | None:
@@ -564,11 +566,8 @@ class IvItem(ChartItem):
         def aware(value: datetime) -> datetime:
             return value.replace(tzinfo=DB_TZ) if value.tzinfo is None else value
 
-        cutoff: datetime = datetime.now(DB_TZ) - timedelta(days=self.PIN_HISTORY_DAYS)
         self._load_pinned_iv(bars[-1].vt_symbol, aware(bars[0].datetime))
         for n, bar in enumerate(bars):
-            if aware(bar.datetime) < cutoff:
-                continue
             ref_dt: datetime = dt if self.fixed_reference else bar.datetime
             self._compute_pinned(n, ref_dt, self._is_live_bar(n))
 
@@ -616,8 +615,8 @@ class IvItem(ChartItem):
             ("atm", WHITE_COLOR, "A固", self.show_atm),
             ("put", DOWN_COLOR, "P固", self.show_put),
             ("call", RED_COLOR, "C固", self.show_call),
-            ("p2", BLUE_COLOR, "P2固", self.show_delta002_put),
-            ("c2", YELLOW_COLOR, "C2固", self.show_delta002_call),
+            ("p2", BLUE_COLOR, "P15固", self.show_delta002_put),
+            ("c2", YELLOW_COLOR, "C08固", self.show_delta002_call),
         ):
             if shown and series in self._pin_strikes:
                 specs.append((series, color, tag))
@@ -1216,7 +1215,7 @@ class IvItem(ChartItem):
 
     @property
     def show_delta002(self) -> bool:
-        """Δ0.02 のどちらかが出ているか（軸やラベルのまとめ判定用）。"""
+        """Δ0.15P/0.08C のどちらかが出ているか（軸やラベルのまとめ判定用）。"""
         return self.show_delta002_put or self.show_delta002_call
 
     def set_show_delta002(self, put: bool, call: bool | None = None) -> None:
@@ -1477,7 +1476,7 @@ class IvItem(ChartItem):
             (self.atm_iv, WHITE_COLOR, self.draw_atm),
             (self.atm_level_iv, SPRING_GREEN_COLOR, self.show_atm_level),
             (self.sigma_plot, YELLOW_COLOR, self.show_sigma),
-            (self.n225_vi, MAGENTA_COLOR, self.show_vi),
+            (self.n225_vi, VI_COLOR, self.show_vi),
             (self.eris_p_iv, DOWN_COLOR, self.draw_put),
             (self.eris_c_iv, RED_COLOR, self.draw_call),
         ] + [
@@ -1811,16 +1810,16 @@ class IvItem(ChartItem):
             ("eris_c", self.eris_c_iv, RED_COLOR, "C", self.draw_call),
             ("atm", self.atm_iv, WHITE_COLOR, "A", self.draw_atm),
             ("atm_level", self.atm_level_iv, SPRING_GREEN_COLOR, "面", self.show_atm_level),
-            ("d002_p", self.delta002_p_iv, BLUE_COLOR, "P2", self.draw_d002_put),
-            ("d002_c", self.delta002_c_iv, YELLOW_COLOR, "C2", self.draw_d002_call),
-            ("vi", self.n225_vi, MAGENTA_COLOR, "VI", self.show_vi),
+            ("d002_p", self.delta002_p_iv, BLUE_COLOR, "P15", self.draw_d002_put),
+            ("d002_c", self.delta002_c_iv, YELLOW_COLOR, "C08", self.draw_d002_call),
+            ("vi", self.n225_vi, VI_COLOR, "VI", self.show_vi),
         ]
         # ピン留め線の札（「固」付き）。出していない系列の札は隠す。
         shown_pins: set[str] = {s for s, _c, _t in self.pin_specs()}
         for series, color, tag in (
             ("atm", WHITE_COLOR, "A固"), ("put", DOWN_COLOR, "P固"),
-            ("call", RED_COLOR, "C固"), ("p2", BLUE_COLOR, "P2固"),
-            ("c2", YELLOW_COLOR, "C2固"),
+            ("call", RED_COLOR, "C固"), ("p2", BLUE_COLOR, "P15固"),
+            ("c2", YELLOW_COLOR, "C08固"),
         ):
             specs.append((
                 "pin_" + series, self.pin_diff[series], color, tag,
@@ -1935,7 +1934,7 @@ class IvItem(ChartItem):
             level_iv = self.atm_level_iv.get(ix, 0.0)
             level = f"面の上下緑({atm_strike_str}) {level_iv:.2f}%"
 
-            # Δ0.02 lines only when the toolbar checkbox is enabled.
+            # Δ0.15P/0.08C lines only when the toolbar checkbox is enabled.
             words: list = []
             if self.draw_d002_put:
                 words.append(put002)
