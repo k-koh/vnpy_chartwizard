@@ -15,6 +15,7 @@ from vnpy.trader.event import EVENT_TICK
 from vnpy.trader.object import ContractData, TickData, BarData, SubscribeRequest
 from vnpy.trader.utility import (
     BarGenerator, ZoneInfo, save_json, load_json, jpx_market_open,
+    INTERVAL_WINDOW_MAP, INTERVAL_HOUR_WINDOW_MAP,
 )
 from vnpy.trader.constant import Interval, Exchange
 from vnpy_spreadtrading.base import SpreadItem, EVENT_SPREAD_DATA
@@ -243,11 +244,18 @@ class ChartWizardWidget(QtWidgets.QWidget):
             "日経VIの前日比（VIポイント）。基準はIVと同じ前日の引け\n"
             "（基準固定なら直近の引け）の時点の日経VI。"
         )
+        # VI 1限月の前日比（VIポイント）。エントリー判定と同じ。
+        self.iv_vi_m1_check: QtWidgets.QCheckBox = QtWidgets.QCheckBox("VI 1限月")
+        self.iv_vi_m1_check.setToolTip(
+            "1限月のオプションだけで計算したVI（先物の足の n225_vi_m1）の前日比\n"
+            "（VIポイント）。基準の取り方は日経VI と同じ。\n"
+            "限月が替わる所では値が飛びます。"
+        )
 
         for box in (
             self.iv_atm_check, self.iv_put_check,
             self.iv_call_check, self.iv_level_check, self.iv_sigma_check,
-            self.iv_vi_check,
+            self.iv_vi_check, self.iv_vi_m1_check,
         ):
             # ATM と 面の上下 は互いにほぼ重なるので、既定では両方とも
             # 出さず、ウィング（Put / Call）だけを出す。
@@ -255,7 +263,9 @@ class ChartWizardWidget(QtWidgets.QWidget):
             box.setChecked(box not in (
                 self.iv_atm_check, self.iv_level_check,
             ))
-            if box not in (self.iv_sigma_check, self.iv_vi_check):
+            if box not in (
+                self.iv_sigma_check, self.iv_vi_check, self.iv_vi_m1_check,
+            ):
                 box.setToolTip("IVパネルのこの系列の表示/非表示")
             box.toggled.connect(self._on_iv_series_toggled)
 
@@ -414,6 +424,7 @@ class ChartWizardWidget(QtWidgets.QWidget):
         hbox.addWidget(self.iv_level_check)
         hbox.addWidget(self.iv_sigma_check)
         hbox.addWidget(self.iv_vi_check)
+        hbox.addWidget(self.iv_vi_m1_check)
         # Δ0.15P/0.08C は IV系列の並びの最後へ
         # （エントリー判定と同じ順番: ATM / Δ0.1 / 面 / σ / Δ0.15P/0.08C）
         hbox.addWidget(self.d002_put_check)
@@ -485,6 +496,7 @@ class ChartWizardWidget(QtWidgets.QWidget):
         chart._items["otm_strike_iv"].show_atm_level = self.iv_level_check.isChecked()
         chart._items["otm_strike_iv"].show_sigma = self.iv_sigma_check.isChecked()
         chart._items["otm_strike_iv"].show_vi = self.iv_vi_check.isChecked()
+        chart._items["otm_strike_iv"].show_vi_m1 = self.iv_vi_m1_check.isChecked()
         chart._items["otm_strike_iv"].line_mode = self.iv_line_check.isChecked()
         chart._items["otm_strike_iv"].fixed_reference = self.fixed_ref_check.isChecked()
         chart._items["otm_strike_iv"].show_delta_lines = self.iv_delta_lines_check.isChecked()
@@ -596,6 +608,7 @@ class ChartWizardWidget(QtWidgets.QWidget):
                     self.iv_level_check.isChecked(),
                     self.iv_sigma_check.isChecked(),
                     self.iv_vi_check.isChecked(),
+                    self.iv_vi_m1_check.isChecked(),
                 )
             chart._update_y_range()
 
@@ -835,6 +848,11 @@ class ChartWizardWidget(QtWidgets.QWidget):
         self.bgs[vt_symbol].main_engine = self.main_engine
 
         chart: ChartWidget = self.create_chart()
+        # カーソルの時刻を「始まり–終わり」で出すための足の幅（日足は 0＝日時だけ）
+        chart.set_interval_minutes(
+            INTERVAL_WINDOW_MAP.get(interval, 0)
+            or INTERVAL_HOUR_WINDOW_MAP.get(interval, 0) * 60
+        )
         self.charts[vt_symbol] = chart
 
         self.tab.addTab(chart, vt_symbol)
