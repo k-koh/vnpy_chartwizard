@@ -216,18 +216,10 @@ class ChartWizardWidget(QtWidgets.QWidget):
             box.toggled.connect(self._on_d002_toggled)
 
         # IV subplot: which series are drawn and how solid their fills are.
-        self.iv_atm_check: QtWidgets.QCheckBox = QtWidgets.QCheckBox("ATM")
         # Put / Call は Δ0.1 の系列。隣の Δ0.15P/0.08C と並ぶので、どちらのデルタか
         # 分かるように札にも入れておく。
         self.iv_put_check: QtWidgets.QCheckBox = QtWidgets.QCheckBox("Δ0.1Put")
         self.iv_call_check: QtWidgets.QCheckBox = QtWidgets.QCheckBox("Δ0.1Call")
-        # ATM の面の上下: 前日比IVから「滑り」を除いた、ボラ水準そのものの動き
-        self.iv_level_check: QtWidgets.QCheckBox = QtWidgets.QCheckBox("面")
-        self.iv_level_check.setToolTip(
-            "ATMの面の上下（前日比IV − 滑り）。\n"
-            "先物が動いてスマイル上を滑っただけの見かけの変化を除いた、\n"
-            "ボラそのものが買われた／売られた分。"
-        )
         # 先物σ: 先物が 0σ（前日終値）から何σ離れているか。IVではないが、
         # 滑りはこれにほぼ比例するので、同じ物差しに並べて見比べられる。
         self.iv_sigma_check: QtWidgets.QCheckBox = QtWidgets.QCheckBox("σ")
@@ -238,31 +230,28 @@ class ChartWizardWidget(QtWidgets.QWidget):
             "この棒より伸びていれば、滑りでは説明できない買いが入っています。"
         )
 
-        # 日経VIの前日比（VIポイント）。エントリー判定と同じ。
-        self.iv_vi_check: QtWidgets.QCheckBox = QtWidgets.QCheckBox("日経VI")
+        # 日経VI固定の前日比（VIポイント）。エントリー判定と同じ。
+        self.iv_vi_check: QtWidgets.QCheckBox = QtWidgets.QCheckBox("日経VI固定")
         self.iv_vi_check.setToolTip(
-            "日経VIの前日比（VIポイント）。基準はIVと同じ前日の引け\n"
+            "日経VI（行使価格固定）の前日比（VIポイント）。\n"
+            "先物が動いたせいで日経VIが動いた分を除き、IVそのものの動きだけを出します\n"
+            "（IV推移・エントリー判定と同じ計算）。基準はIVと同じ前日の引け\n"
             "（基準固定なら直近の引け）の時点の日経VI。"
         )
-        # VI 1限月の前日比（VIポイント）。エントリー判定と同じ。
-        self.iv_vi_m1_check: QtWidgets.QCheckBox = QtWidgets.QCheckBox("VI 1限月")
+        # VI1限月固定の前日比（VIポイント）。エントリー判定と同じ。
+        self.iv_vi_m1_check: QtWidgets.QCheckBox = QtWidgets.QCheckBox("VI1限月固定")
         self.iv_vi_m1_check.setToolTip(
-            "1限月のオプションだけで計算したVI（先物の足の n225_vi_m1）の前日比\n"
-            "（VIポイント）。基準の取り方は日経VI と同じ。\n"
+            "1限月のオプションだけで計算したVI（行使価格固定）の前日比（VIポイント）。\n"
+            "先物の移動分の除き方と基準の取り方は 日経VI固定 と同じ。\n"
             "限月が替わる所では値が飛びます。"
         )
 
         for box in (
-            self.iv_atm_check, self.iv_put_check,
-            self.iv_call_check, self.iv_level_check, self.iv_sigma_check,
+            self.iv_put_check, self.iv_call_check, self.iv_sigma_check,
             self.iv_vi_check, self.iv_vi_m1_check,
         ):
-            # ATM と 面の上下 は互いにほぼ重なるので、既定では両方とも
-            # 出さず、ウィング（Put / Call）だけを出す。
             # 初期値は connect の前に入れる。
-            box.setChecked(box not in (
-                self.iv_atm_check, self.iv_level_check,
-            ))
+            box.setChecked(True)
             if box not in (
                 self.iv_sigma_check, self.iv_vi_check, self.iv_vi_m1_check,
             ):
@@ -274,30 +263,22 @@ class ChartWizardWidget(QtWidgets.QWidget):
         self.iv_line_check.setChecked(True)
         self.iv_line_check.setToolTip(
             "IVパネルを線で描きます（OFFで棒）。\n"
-            "基準固定がOFFのときは、基準が入れ替わる17:00で線を切ります。\n"
-            "行使価格が入れ替わった足へつなぐ線は破線です。"
+            "基準固定がOFFのときは、基準が入れ替わる17:00で線を切ります。"
         )
         self.iv_line_check.toggled.connect(self._on_iv_line_toggled)
 
-        # デルタ線 / ピン留め線（エントリー判定と同じ切替）。どの系列を出すかは
-        # ATM / Δ0.1 / Δ0.15P/0.08C のチェックに従い、こちらは線の種類を選ぶ。
-        self.iv_delta_lines_check: QtWidgets.QCheckBox = QtWidgets.QCheckBox("デルタ線")
-        self.iv_delta_lines_check.setChecked(False)
-        self.iv_delta_lines_check.setToolTip(
-            "ATM / Δ0.1 / Δ0.15P/0.08C のデルタ線（足ごとにその時のΔで行使価格を\n"
-            "選び直す線）の表示/非表示。ピン留め線だけ見たいときにOFF。"
-        )
+        # PUT / CALL のIVは固定行使価格のピン留め線で出す（エントリー判定と同じ）。
+        # どの系列を出すかは Δ0.1 / Δ0.15P/0.08C のチェックに従う。
         self.iv_pinned_check: QtWidgets.QCheckBox = QtWidgets.QCheckBox("ピン留め")
         self.iv_pinned_check.setChecked(True)
         self.iv_pinned_check.setToolTip(
-            "ピン留め線（固定行使価格）。最新の足の ATM / Δ0.1 / Δ0.15P/0.08C の行使価格に\n"
+            "ピン留め線（固定行使価格）。最新の足の Δ0.1 / Δ0.15P/0.08C の行使価格に\n"
             "固定し、その銘柄の前日比IVを追います（破線）。過去の値はDBの15分足\n"
             "（表示期間すべて）、形成中の足はティックでOptionMasterの\n"
             "チェーンから更新します。行使価格は「新規チャート」や基準固定の切替で\n"
             "付け直します。※15分足より細かい足では、その足を含む15分足の値です。"
         )
-        for box in (self.iv_delta_lines_check, self.iv_pinned_check):
-            box.toggled.connect(self._on_iv_line_kinds_toggled)
+        self.iv_pinned_check.toggled.connect(self._on_iv_pinned_toggled)
 
         self.iv_alpha_spin: QtWidgets.QDoubleSpinBox = QtWidgets.QDoubleSpinBox()
         self.iv_alpha_spin.setRange(0.05, 1.00)
@@ -339,18 +320,13 @@ class ChartWizardWidget(QtWidgets.QWidget):
         )
         self.fixed_ref_check.toggled.connect(self._on_fixed_ref_toggled)
 
-        # Toggle the strike-roll (prev|now) labels on the IV subplot.
-        self.strike_roll_check: QtWidgets.QCheckBox = QtWidgets.QCheckBox("行使価格変更")
-        self.strike_roll_check.setChecked(True)
-        self.strike_roll_check.toggled.connect(self._on_strike_roll_toggled)
-
         # ▲ IV-expansion entry signals on the IV subplot (ATM + both wings
         # rising together, roll-adjusted, held for 3 bars).
         self.entry_signal_check: QtWidgets.QCheckBox = QtWidgets.QCheckBox("▲エントリー")
         self.entry_signal_check.setChecked(True)
         self.entry_signal_check.setToolTip(
             "ATM IVと両ウィング(Δ0.1 Put/Call)が揃って上昇し、3本維持した点に▲を表示。\n"
-            "行使価格変更の段差・寄り付き30分・薄商いは除外（騙し対策）。"
+            "Δ0.1の行使価格が替わった足の段差・寄り付き30分・薄商いは除外（騙し対策）。"
         )
         self.entry_signal_check.toggled.connect(self._on_entry_signal_toggled)
 
@@ -415,21 +391,17 @@ class ChartWizardWidget(QtWidgets.QWidget):
         hbox.addWidget(QtWidgets.QLabel("時間足"))
         hbox.addWidget(self.interval_combo)
         hbox.addWidget(self.button)
-        hbox.addWidget(self.strike_roll_check)
         hbox.addWidget(self.entry_signal_check)
         hbox.addWidget(QtWidgets.QLabel("IV"))
-        hbox.addWidget(self.iv_atm_check)
         hbox.addWidget(self.iv_put_check)
         hbox.addWidget(self.iv_call_check)
-        hbox.addWidget(self.iv_level_check)
         hbox.addWidget(self.iv_sigma_check)
         hbox.addWidget(self.iv_vi_check)
         hbox.addWidget(self.iv_vi_m1_check)
         # Δ0.15P/0.08C は IV系列の並びの最後へ
-        # （エントリー判定と同じ順番: ATM / Δ0.1 / 面 / σ / Δ0.15P/0.08C）
+        # （エントリー判定と同じ順番: Δ0.1 / σ / VI / Δ0.15P/0.08C）
         hbox.addWidget(self.d002_put_check)
         hbox.addWidget(self.d002_call_check)
-        hbox.addWidget(self.iv_delta_lines_check)
         hbox.addWidget(self.iv_pinned_check)
         hbox.addWidget(self.iv_line_check)
         hbox.addWidget(QtWidgets.QLabel("透明度"))
@@ -484,22 +456,17 @@ class ChartWizardWidget(QtWidgets.QWidget):
         # apply the current Δ0.15P/0.08C toggle state to the new chart's IvItem
         chart._items["otm_strike_iv"].show_delta002_put = self.d002_put_check.isChecked()
         chart._items["otm_strike_iv"].show_delta002_call = self.d002_call_check.isChecked()
-        # apply the current strike-roll label toggle state
-        chart._items["otm_strike_iv"].show_strike_roll = self.strike_roll_check.isChecked()
         # apply the current ▲ entry-signal toggle state
         chart._items["otm_strike_iv"].show_entry_signal = self.entry_signal_check.isChecked()
         # apply the current IV bar settings
         chart._items["otm_strike_iv"].fill_alpha = self.iv_alpha_spin.value()
-        chart._items["otm_strike_iv"].show_atm = self.iv_atm_check.isChecked()
         chart._items["otm_strike_iv"].show_put = self.iv_put_check.isChecked()
         chart._items["otm_strike_iv"].show_call = self.iv_call_check.isChecked()
-        chart._items["otm_strike_iv"].show_atm_level = self.iv_level_check.isChecked()
         chart._items["otm_strike_iv"].show_sigma = self.iv_sigma_check.isChecked()
         chart._items["otm_strike_iv"].show_vi = self.iv_vi_check.isChecked()
         chart._items["otm_strike_iv"].show_vi_m1 = self.iv_vi_m1_check.isChecked()
         chart._items["otm_strike_iv"].line_mode = self.iv_line_check.isChecked()
         chart._items["otm_strike_iv"].fixed_reference = self.fixed_ref_check.isChecked()
-        chart._items["otm_strike_iv"].show_delta_lines = self.iv_delta_lines_check.isChecked()
         chart._items["otm_strike_iv"].show_pinned = self.iv_pinned_check.isChecked()
         # wire the trend overlay: y-range delegation + current toggle states
         trend_item = chart._items["trend"]
@@ -589,23 +556,14 @@ class ChartWizardWidget(QtWidgets.QWidget):
                 item.set_fixed_reference(checked)
             chart._update_y_range()
 
-    def _on_strike_roll_toggled(self, checked: bool) -> None:
-        """Show/hide the strike-roll (prev|now) labels on every open chart."""
-        for chart in self.charts.values():
-            item = chart._items.get("otm_strike_iv")
-            if isinstance(item, IvItem):
-                item.set_show_strike_roll(checked)
-
     def _on_iv_series_toggled(self, _checked: bool) -> None:
-        """Show/hide ATM / Δ0.1 Put / Δ0.1 Call on every open chart's IV row."""
+        """Show/hide Δ0.1 Put / Δ0.1 Call / σ / VI on every open chart's IV row."""
         for chart in self.charts.values():
             item = chart._items.get("otm_strike_iv")
             if isinstance(item, IvItem):
                 item.set_series_visible(
-                    self.iv_atm_check.isChecked(),
                     self.iv_put_check.isChecked(),
                     self.iv_call_check.isChecked(),
-                    self.iv_level_check.isChecked(),
                     self.iv_sigma_check.isChecked(),
                     self.iv_vi_check.isChecked(),
                     self.iv_vi_m1_check.isChecked(),
@@ -619,15 +577,12 @@ class ChartWizardWidget(QtWidgets.QWidget):
             if isinstance(item, IvItem):
                 item.set_line_mode(checked)
 
-    def _on_iv_line_kinds_toggled(self, _checked: bool) -> None:
-        """デルタ線 / ピン留め線の表示を、開いている全チャートに反映する。"""
+    def _on_iv_pinned_toggled(self, checked: bool) -> None:
+        """ピン留め線の表示を、開いている全チャートに反映する。"""
         for chart in self.charts.values():
             item = chart._items.get("otm_strike_iv")
             if isinstance(item, IvItem):
-                item.set_line_kinds(
-                    self.iv_delta_lines_check.isChecked(),
-                    self.iv_pinned_check.isChecked(),
-                )
+                item.set_show_pinned(checked)
             chart._update_y_range()
 
     def _on_iv_alpha_changed(self, value: float) -> None:
