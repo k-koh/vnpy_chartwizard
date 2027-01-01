@@ -5,8 +5,8 @@ from dataclasses import dataclass
 import math
 import pyqtgraph as pg
 
-from vnpy.chart.base import BAR_WIDTH, PEN_WIDTH, to_int, DOWN_COLOR, UP_COLOR, YELLOW_COLOR, WHITE_COLOR, BLUE_COLOR, \
-    GREEN_COLOR, ORANGE_COLOR, RED_COLOR, SPRING_GREEN_COLOR, \
+from vnpy.chart.base import BAR_WIDTH, PEN_WIDTH, to_int, UP_COLOR, YELLOW_COLOR, WHITE_COLOR, \
+    GREEN_COLOR, ORANGE_COLOR, SPRING_GREEN_COLOR, \
     GREY_COLOR, IV_RANGE_WIDTH
 from vnpy.chart.item import (
     ChartItem, make_axis_tag, place_axis_tag, SIGMA_STEPS, make_sigma_pen,
@@ -25,10 +25,18 @@ from vnpy_optionmaster.base import APP_NAME as OPTION_APP_NAME
 
 # 前日比IVの0の線（エントリー判定の前日比IVと同じ色）
 ZERO_LINE_COLOR = (170, 170, 170)
-# 日経VI固定の線（エントリー判定・IV推移と同じピンク #ff4081）
-VI_COLOR = (255, 64, 129)
+# 日経VI固定の線（エントリー判定・IV推移と同じマゼンタ #ff00ff）
+VI_COLOR = (255, 0, 255)
 # VI1限月固定の線（エントリー判定・IV推移と同じ薄いピンク #ffb0ff）
 VI_M1_COLOR = (255, 176, 255)
+# プット・コールのピン留め線の色（エントリー判定・IV推移と同じ並び）。
+# 出している線の順に先頭から使う（IvItem.pin_specs）。
+PUT_COLORS = ((75, 255, 255), (155, 123, 255))
+CALL_COLORS = ((255, 64, 64), (255, 165, 0))
+# IV推移（matplotlib、100dpi）の太さ・大きさは pt。画面の px に直す倍率。
+PT_TO_PX: float = 100 / 72
+# 足の間隔がこの px より狭いときは × を付けない（エントリー判定と同じ）
+MARK_MIN_SPACING: float = 6.0
 
 
 class IvAxisItem(pg.AxisItem):
@@ -77,6 +85,10 @@ class IvItem(ChartItem):
     PIN_SERIES: Dict[str, tuple[str, ...]] = {
         "put": ("P",), "call": ("C",),
         "p2": ("P",), "c2": ("C",),
+    }
+    # 系列 → 札
+    PIN_TAGS: Dict[str, str] = {
+        "put": "P固", "call": "C固", "p2": "P15固", "c2": "C08固",
     }
 
     def __init__(self, manager: BarManager):
@@ -127,17 +139,15 @@ class IvItem(ChartItem):
         #           日をまたいだ水準の動きは見えない。
         self.fixed_reference: bool = True
 
-        # Δ0.15P/0.08C のピン留め線を出すか（ツールバーのチェック）。
-        # プット・コールを別々に切り替える（Δ0.1 と同じ扱い）。
-        self.show_delta002_put: bool = True
-        self.show_delta002_call: bool = True
+        # ピン留め線を出すか（ツールバーの Δ0.15P/0.08C と Δ0.1P/C）。
+        # プットとコールは一緒に出し入れする（エントリー判定・IV推移と同じ）。
+        self.show_ref: bool = False
+        self.show_ref01: bool = True
 
         # Bars, drawn the same way as the エントリー判定 chart: translucent
         # fill + solid outline, shortest bar in front. Series can be hidden and
         # the fill weight is adjustable from the toolbar.
         self.fill_alpha: float = 0.45
-        self.show_put: bool = True
-        self.show_call: bool = True
         self.show_sigma: bool = False
         self.show_vi: bool = True
         self.show_vi_m1: bool = True
@@ -208,8 +218,7 @@ class IvItem(ChartItem):
         # --- ピン留め線 ---------------------------------------------------
         # 最新の足の行使価格に固定し、その銘柄の前日比を追う（IV時系列
         # チャートのピン留めと同じ考え方）。どの系列を出すかは
-        # show_put / show_call / … に従う。
-        self.show_pinned: bool = True
+        # show_ref / show_ref01 に従う。
         # 系列 → 固定した行使価格（キャッシュを作り直すときに付け直す）
         self._pin_strikes: Dict[str, int] = {}
         # 銘柄(vt_symbol) → {15分足の開始時刻: IV(%)}（DBの15m足）と並べた時刻
@@ -556,32 +565,28 @@ class IvItem(ChartItem):
             ref_dt: datetime = dt if self.fixed_reference else bar.datetime
             self._compute_pinned(n, ref_dt, self._is_live_bar(n))
 
-    def set_show_pinned(self, pinned: bool) -> None:
-        """ピン留め線を出すか。"""
-        if self.show_pinned == pinned:
-            return
-        self.show_pinned = pinned
-        if pinned and self.eris_p_iv:
-            bars = self._manager.get_all_bars()
-            self._init_pinned(bars, datetime.now(DB_TZ))
-        self.iv_ranges.clear()
-        self._invalidate()
-        self.refresh_y_range()
-
     def pin_specs(self) -> list[tuple[str, tuple, str]]:
-        """出すピン留め線: (系列, 色, 札)。"""
-        if not self.show_pinned or not self._pin_strikes:
-            return []
-        specs: list[tuple[str, tuple, str]] = []
-        for series, color, tag, shown in (
-            ("put", DOWN_COLOR, "P固", self.show_put),
-            ("call", RED_COLOR, "C固", self.show_call),
-            ("p2", BLUE_COLOR, "P15固", self.show_delta002_put),
-            ("c2", YELLOW_COLOR, "C08固", self.show_delta002_call),
-        ):
-            if shown and series in self._pin_strikes:
-                specs.append((series, color, tag))
-        return specs
+        """出すピン留め線: (系列, 色, 札)。並びは描く順。
+
+        色はエントリー判定・IV推移と同じ決め方: Δ0.15P/0.08C、Δ0.1P/C の順に、
+        プットは青系・コールは赤系を先頭から使う。片方だけ出しているときは、
+        どちらでも1番目の色になる。行使価格が取れていない線は色を使わない。
+        """
+        shown: list[str] = []
+        if self.show_ref:
+            shown += ["p2", "c2"]
+        if self.show_ref01:
+            shown += ["put", "call"]
+        puts = iter(PUT_COLORS)
+        calls = iter(CALL_COLORS)
+        return [
+            (
+                series,
+                next(puts if self.PIN_SERIES[series] == ("P",) else calls),
+                self.PIN_TAGS[series],
+            )
+            for series in shown if series in self._pin_strikes
+        ]
 
     def reload_prev_day_data(self) -> None:
         """Re-read the previous session's IVs after OptionMaster reloaded them.
@@ -659,8 +664,7 @@ class IvItem(ChartItem):
             self._compute_vi_fix(list(range(len(bars))), dt)
 
             # ピン留め線: 行使価格を最新の足に固定し、全部の足に付ける
-            if self.show_pinned:
-                self._init_pinned(bars, dt)
+            self._init_pinned(bars, dt)
 
         new_bar = True if ix not in self.eris_p_iv else False
         update = False
@@ -706,7 +710,7 @@ class IvItem(ChartItem):
 
             # ピン留め線の最新の足: 形成中ならチェーンの今のIV（ティック更新）。
             # 行使価格は付け直さない（付け直しは履歴の読み直し／再表示で）。
-            if self.show_pinned and self._pin_strikes:
+            if self._pin_strikes:
                 self._compute_pinned(ix, ref_dt, self._is_live_bar(ix))
 
         # Return if already calcualted
@@ -719,24 +723,20 @@ class IvItem(ChartItem):
         # Create objects
         atm_iv_daily: float = self.get_impv_values(ix)
 
-        # Each series: (current value, previous-bar value, pen). The previous
-        # value comes from the per-index cache so we can connect consecutive
-        # bars into a line.
-        series_points: list[tuple[float, float | None, QtGui.QPen]] = []
+        # 棒で描く系列: (値, ペン)。線のとき（line_mode）とピン留め線は、足ごと
+        # の絵ではなく paint() でまとめて描く（_draw_lines）。
+        series_points: list[tuple[float, QtGui.QPen]] = []
         if self.show_sigma:
             series_points.append(
-                (self.sigma_plot.get(ix, 0.0), self.sigma_plot.get(ix - 1),
-                 self.sigma_pen)
+                (self.sigma_plot.get(ix, 0.0), self.sigma_pen)
             )
         if self.show_vi:
             series_points.append(
-                (self.n225_vi.get(ix, 0.0), self.n225_vi.get(ix - 1),
-                 self.vi_pen)
+                (self.n225_vi.get(ix, 0.0), self.vi_pen)
             )
         if self.show_vi_m1:
             series_points.append(
-                (self.n225_vi_m1.get(ix, 0.0), self.n225_vi_m1.get(ix - 1),
-                 self.vi_m1_pen)
+                (self.n225_vi_m1.get(ix, 0.0), self.vi_m1_pen)
             )
 
         picture = QtGui.QPicture()
@@ -759,43 +759,8 @@ class IvItem(ChartItem):
         # bar still shows through, a solid outline for identity, the SHORTEST
         # bar last so it is never buried, and every outline after every fill.
         half: float = BAR_WIDTH
-        bars: list[tuple[float, QtGui.QPen]] = [
-            (value, pen) for value, _prev_value, pen in series_points
-        ]
+        bars: list[tuple[float, QtGui.QPen]] = [] if self.line_mode else series_points
         bars.sort(key=lambda t: abs(t[0]), reverse=True)
-
-        if self.line_mode:
-            # 線: 1本前の点からこの点へ（エントリー判定の「線」と同じ）。
-            # 基準固定 OFF で基準が入れ替わった足（毎日17:00）は、前の基準の
-            # 最後の点とつながない。
-            ref_break: bool = bool(
-                not self.fixed_reference and own_reference and previous_own
-                and own_reference != previous_own
-            )
-            for value, prev_value, pen in series_points:
-                if not value:
-                    continue
-                if prev_value and not ref_break:
-                    seg_pen: QtGui.QPen = QtGui.QPen(pen)
-                    seg_pen.setWidthF(1.5)
-                    seg_pen.setCosmetic(True)       # 太さは画面の px
-                    painter.setPen(seg_pen)
-                    painter.drawLine(
-                        QtCore.QPointF(ix - 1, prev_value),
-                        QtCore.QPointF(ix, value),
-                    )
-                # 点の印は短い太い横棒（drawPoint は QPicture の再生時に
-                # データ座標で太さが拡大されてしまうため）
-                dot_pen: QtGui.QPen = QtGui.QPen(pen)
-                dot_pen.setWidthF(3.0)
-                dot_pen.setCosmetic(True)
-                dot_pen.setStyle(QtCore.Qt.PenStyle.SolidLine)
-                painter.setPen(dot_pen)
-                painter.drawLine(
-                    QtCore.QPointF(ix - 0.12, value),
-                    QtCore.QPointF(ix + 0.12, value),
-                )
-            bars = []                   # 棒は描かない
 
         painter.setPen(QtCore.Qt.PenStyle.NoPen)
         for value, pen in bars:
@@ -816,34 +781,6 @@ class IvItem(ChartItem):
             painter.drawRect(QtCore.QRectF(
                 ix - half, min(0.0, value), half * 2, abs(value)
             ))
-
-        # ピン留め線（固定行使価格）: 破線＋点。棒モードでも
-        # 線で描く（棒を重ねると読めないため）。基準固定OFFで基準が入れ替わる足では線を切る。
-        pin_ref_break: bool = bool(
-            not self.fixed_reference and own_reference and previous_own
-            and own_reference != previous_own
-        )
-        for series, color, _tag in self.pin_specs():
-            value = self.pin_diff[series].get(ix)
-            if value is None:
-                continue
-            prev_value = self.pin_diff[series].get(ix - 1)
-            if prev_value is not None and not pin_ref_break:
-                pin_pen: QtGui.QPen = pg.mkPen(color=color)
-                pin_pen.setWidthF(1.5)
-                pin_pen.setCosmetic(True)
-                pin_pen.setStyle(QtCore.Qt.PenStyle.DashLine)
-                painter.setPen(pin_pen)
-                painter.drawLine(
-                    QtCore.QPointF(ix - 1, prev_value), QtCore.QPointF(ix, value)
-                )
-            pin_dot: QtGui.QPen = pg.mkPen(color=color)
-            pin_dot.setWidthF(2.0)
-            pin_dot.setCosmetic(True)
-            painter.setPen(pin_dot)
-            painter.drawLine(
-                QtCore.QPointF(ix - 0.12, value), QtCore.QPointF(ix + 0.12, value)
-            )
 
         # 0の線（棒・線の上に重ねる）
         painter.setPen(self.zero_pen)
@@ -1028,28 +965,6 @@ class IvItem(ChartItem):
         self.iv_ranges[(min_ix, max_ix)] = (min_iv, max_iv)
         return min_iv, max_iv
 
-    @property
-    def show_delta002(self) -> bool:
-        """Δ0.15P/0.08C のどちらかが出ているか（軸やラベルのまとめ判定用）。"""
-        return self.show_delta002_put or self.show_delta002_call
-
-    def set_show_delta002(self, put: bool, call: bool | None = None) -> None:
-        """Toggle the d002 series; clear caches so bars and y-range recompute."""
-        if call is None:            # 旧来の1引数呼び出し（両方まとめて）
-            call = put
-        if (self.show_delta002_put, self.show_delta002_call) == (put, call):
-            return
-        self.show_delta002_put = put
-        self.show_delta002_call = call
-        self.iv_ranges.clear()
-        self.refresh_y_range()
-        # Invalidate cached bar pictures WITHOUT dropping the keys: the base
-        # paint loop indexes _bar_picutures[ix] and bounds max_ix by its len,
-        # so clearing the dict would blank the whole item.
-        self._bar_picutures = {ix: None for ix in self._bar_picutures}
-        self._item_picuture = None
-        self.update()
-
     def set_show_entry_signal(self, show: bool) -> None:
         """Toggle the ▲ IV-expansion entry labels."""
         if self.show_entry_signal == show:
@@ -1076,16 +991,16 @@ class IvItem(ChartItem):
         self._invalidate()
 
     def set_series_visible(
-        self, put: bool, call: bool, sigma: bool = False,
+        self, ref: bool, ref01: bool, sigma: bool = False,
         vi: bool = True, vi_m1: bool = True
     ) -> None:
-        """Show/hide Δ0.1 Put, Δ0.1 Call, 先物σ, 日経VI固定 and VI1限月固定."""
-        state = (put, call, sigma, vi, vi_m1)
-        if state == (self.show_put, self.show_call, self.show_sigma,
+        """Show/hide Δ0.15P/0.08C, Δ0.1P/C, 先物σ, 日経VI固定 and VI1限月固定."""
+        state = (ref, ref01, sigma, vi, vi_m1)
+        if state == (self.show_ref, self.show_ref01, self.show_sigma,
                      self.show_vi, self.show_vi_m1):
             return
         (
-            self.show_put, self.show_call, self.show_sigma,
+            self.show_ref, self.show_ref01, self.show_sigma,
             self.show_vi, self.show_vi_m1
         ) = state
         self.iv_ranges.clear()
@@ -1204,9 +1119,133 @@ class IvItem(ChartItem):
             return
         self._apply_y_range(view_box, low - pad, high + pad)
 
+    def _line_points(
+        self, data: Dict[int, float], first: int, last: int, skip_zero: bool
+    ) -> list[list[tuple[int, float]]]:
+        """first〜last の点を、つなぐ区間ごとに分けて返す。値の無い足と、基準
+        固定OFFで基準が入れ替わる足（毎日17:00）で切る。先物σとVIの 0 は
+        「値が無い」の意味なので skip_zero で飛ばす。"""
+        runs: list[list[tuple[int, float]]] = []
+        run: list[tuple[int, float]] = []
+        for ix in range(first, last):
+            value = data.get(ix)
+            missing: bool = value is None or (skip_zero and not value)
+            own = self.own_ref_dates.get(ix)
+            previous_own = self.own_ref_dates.get(ix - 1)
+            if run and (missing or (
+                not self.fixed_reference and own and previous_own
+                and own != previous_own
+            )):
+                runs.append(run)
+                run = []
+            if not missing:
+                run.append((ix, value))
+        if run:
+            runs.append(run)
+        return runs
+
+    def _draw_lines(self, painter: QtGui.QPainter) -> None:
+        """先物σ・PUT / CALL・VI の線を IV推移 と同じ見た目で描く。
+
+        先物σは細めの線＋小さな点、PUT / CALL は破線＋×、VIは実線＋×。線は少し
+        薄くして、× は黒で縁取る。足の間隔が狭いときは × なしではっきり描く。
+        × の形と大きさが拡大で変わらないよう、画面の px で描く。棒モードでは
+        PUT / CALL だけ（ほかは棒）。"""
+        view_box = self.getViewBox()
+        if view_box is None or not self._bar_picutures:
+            return
+        (left, right), _ = view_box.viewRange()
+        # 端で線が切れないよう、見える範囲より1本ずつ外まで描く
+        first: int = max(0, int(left) - 1)
+        last: int = min(len(self._bar_picutures), int(right) + 3)
+        # 線を先に描くので、まだ計算していない足の値をここで揃える
+        for ix in range(first, last):
+            if self._bar_picutures.get(ix) is None:
+                self.get_impv_values(ix)
+
+        transform: QtGui.QTransform = painter.worldTransform()
+        spacing: float = abs(transform.m11())
+        marks_on: bool = spacing >= MARK_MIN_SPACING
+        count: float = max(right - left, 1.0)
+        mark_size: float = min(7.0, max(4.0, 7.0 * (60 / count) ** 0.5)) * PT_TO_PX
+        # 窓が狭いときは、隣の × とつながらない大きさまで小さくする
+        mark_half: float = min(mark_size, max(spacing * 0.9, 4.0 * PT_TO_PX)) / 2
+
+        # (値, 色, 破線か, 先物σか)。並びは奥から手前（IV推移 と同じ）
+        series: list[tuple[Dict[int, float], tuple, bool, bool]] = []
+        if self.line_mode and self.show_sigma:
+            series.append((self.sigma_plot, YELLOW_COLOR, False, True))
+        for name, color, _tag in self.pin_specs():
+            series.append((self.pin_diff[name], color, True, False))
+        if self.line_mode and self.show_vi:
+            series.append((self.n225_vi, VI_COLOR, False, False))
+        if self.line_mode and self.show_vi_m1:
+            series.append((self.n225_vi_m1, VI_M1_COLOR, False, False))
+
+        painter.save()
+        painter.resetTransform()
+        painter.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing)
+        painter.setBrush(QtCore.Qt.BrushStyle.NoBrush)
+
+        crosses: list[tuple[tuple, list[QtCore.QLineF]]] = []
+        for data, color, dashed, is_sigma in series:
+            runs: list[list[QtCore.QPointF]] = [
+                [transform.map(QtCore.QPointF(ix, value)) for ix, value in run]
+                for run in self._line_points(data, first, last, not dashed)
+            ]
+            if is_sigma:
+                width, alpha = 1.5, 0.9
+            else:
+                width, alpha = (2.0, 0.7) if marks_on else (1.4, 0.95)
+            line_color: QtGui.QColor = QtGui.QColor(*color)
+            line_color.setAlphaF(alpha)
+            pen: QtGui.QPen = QtGui.QPen(line_color, width * PT_TO_PX)
+            pen.setJoinStyle(QtCore.Qt.PenJoinStyle.RoundJoin)
+            if dashed:
+                pen.setCapStyle(QtCore.Qt.PenCapStyle.FlatCap)
+                pen.setDashPattern([3.7, 1.6])      # matplotlib の "--"
+            painter.setPen(pen)
+            for points in runs:
+                if len(points) > 1:
+                    painter.drawPolyline(QtGui.QPolygonF(points))
+
+            if is_sigma:
+                painter.setPen(QtCore.Qt.PenStyle.NoPen)
+                painter.setBrush(QtGui.QColor(*color))
+                # matplotlib の "." は指定の半分の大きさの丸に縁 1pt
+                radius: float = (3.0 / 2 + 1.0) / 2 * PT_TO_PX
+                for points in runs:
+                    for point in points:
+                        painter.drawEllipse(point, radius, radius)
+                painter.setBrush(QtCore.Qt.BrushStyle.NoBrush)
+            elif marks_on:
+                h: float = mark_half
+                lines: list[QtCore.QLineF] = []
+                for points in runs:
+                    for p in points:
+                        lines.append(QtCore.QLineF(p.x() - h, p.y() - h, p.x() + h, p.y() + h))
+                        lines.append(QtCore.QLineF(p.x() - h, p.y() + h, p.x() + h, p.y() - h))
+                crosses.append((color, lines))
+
+        # × は全部の線より手前。系列ごとに、黒の縁 → 色の順
+        for color, lines in crosses:
+            for mark_color, mark_width in (((0, 0, 0), 3.6), (color, 1.6)):
+                mark_pen: QtGui.QPen = QtGui.QPen(
+                    QtGui.QColor(*mark_color), mark_width * PT_TO_PX
+                )
+                mark_pen.setCapStyle(QtCore.Qt.PenCapStyle.FlatCap)
+                painter.setPen(mark_pen)
+                painter.drawLines(lines)
+        painter.restore()
+
     def paint(self, painter, opt, w) -> None:
         """Draw the item, then (re)position the latest-point value labels."""
+        # 線は 0の線・σの段より奥、棒よりは手前（IV推移・エントリー判定と同じ）
+        if self.line_mode:
+            self._draw_lines(painter)
         super().paint(painter, opt, w)
+        if not self.line_mode:
+            self._draw_lines(painter)
         self._ensure_y_range()
         self._update_value_labels()
         self._update_now_sigma_label()
@@ -1552,14 +1591,11 @@ class IvItem(ChartItem):
             ("vi_m1", self.n225_vi_m1, VI_M1_COLOR, "VI1固", self.show_vi_m1),
         ]
         # ピン留め線の札（「固」付き）。出していない系列の札は隠す。
-        shown_pins: set[str] = {s for s, _c, _t in self.pin_specs()}
-        for series, color, tag in (
-            ("put", DOWN_COLOR, "P固"), ("call", RED_COLOR, "C固"),
-            ("p2", BLUE_COLOR, "P15固"), ("c2", YELLOW_COLOR, "C08固"),
-        ):
+        pin_colors: Dict[str, tuple] = {s: c for s, c, _t in self.pin_specs()}
+        for series, tag in self.PIN_TAGS.items():
             specs.append((
-                "pin_" + series, self.pin_diff[series], color, tag,
-                series in shown_pins,
+                "pin_" + series, self.pin_diff[series],
+                pin_colors.get(series, WHITE_COLOR), tag, series in pin_colors,
             ))
 
         for key, data, color, tag, visible in specs:
@@ -1574,6 +1610,7 @@ class IvItem(ChartItem):
                 label = make_axis_tag(vb, color, size=9)
                 label.setZValue(7)     # 先物σの札より手前
                 self._value_labels[key] = label
+            label.setColor(color)      # 出している線の組み合わせで色が変わる
             # 高さはその値そのもの。表示範囲の外なら端で止めて矢印を付ける。
             text: str = f"{tag}{value:+.2f}"
             pos_y: float = value
@@ -1643,7 +1680,7 @@ class IvItem(ChartItem):
             if self.show_sigma:
                 words.append(f"先物σ黄 {self.sigma_values.get(ix, 0.0):+.2f}")
             if self.show_vi:
-                words.append(f"日経VI固定ピンク {self.n225_vi.get(ix, 0.0):+.2f}")
+                words.append(f"日経VI固定マゼンタ {self.n225_vi.get(ix, 0.0):+.2f}")
             if self.show_vi_m1:
                 words.append(f"VI1限月固定薄ピンク {self.n225_vi_m1.get(ix, 0.0):+.2f}")
 
